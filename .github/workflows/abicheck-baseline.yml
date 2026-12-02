@@ -89,6 +89,8 @@ jobs:
           echo "$compiler_bin" >> "$GITHUB_PATH"
       - name: Prepare client matrix
         run: |
+          python3 -m venv "$RUNNER_TEMP/checker-python"
+          echo "$RUNNER_TEMP/checker-python/bin" >> "$GITHUB_PATH"
           mkdir __abi_report
           cat > clients.yml <<EOF
           config: .github/abicheck/.abicheck.yml

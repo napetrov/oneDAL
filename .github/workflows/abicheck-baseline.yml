@@ -105,7 +105,7 @@ jobs:
         id: release
         env:
           ABICHECK_MEMORY_TRACE: ${{ github.workspace }}/__abi_report/extraction.jsonl
-        uses: abicheck/abicheck/actions/compare-clients@c14095c1badec49bd59605946cd77d6373ba0f07
+        uses: abicheck/abicheck/actions/compare-clients@6796bd68f15032d49a365af8913c26fb69cf1884
         with:
           sdk: __release_lnx/daal/latest
           matrix: clients.yml

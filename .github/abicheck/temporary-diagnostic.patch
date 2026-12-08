@@ -1,45 +1,1548 @@
+diff --git a/abicheck/compare/constant_initializers.py b/abicheck/compare/constant_initializers.py
+new file mode 100644
+index 000000000..50d2449d5
+--- /dev/null
++++ b/abicheck/compare/constant_initializers.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Recognize associative-container initializers in legacy constant evidence."""
++
++from __future__ import annotations
++
++import re
++from collections import Counter
++from collections.abc import Iterable
++
++from ..diff_default_value_reliability import _is_expr_fingerprint
++from ..diff_helpers import make_change
++from ..model.change import Change
++from ..model.change_catalog.kinds import ChangeKind
++from ..model.declarations import Variable
++from ..model.mangled_name import _strip_abi_tag_suffixes
++from .variable_names import qualified_variable_name
++
++_ASSOCIATIVE_TYPE = re.compile(
++    r"(?:const\s+)?"
++    r"(?P<scope>std::(?:(?:__\w+)::)?)?"
++    r"(?:unordered_)?(?:multi)?(?:map|set)\s*<.+>(?:\s+const)?"
++)
++
++
++def _is_associative_object(variable: Variable) -> bool:
++    spelling = _ASSOCIATIVE_TYPE.fullmatch(variable.type)
++    if spelling is None or not variable.is_const:
++        return False
++    if spelling["scope"]:
++        return True
++    # CastXML can omit the namespace in the spelling while capturing the
++    # actual type declaration separately. A similarly named user type does
++    # not identify a standard-library container.
++    identities = variable.type_identities_fact
++    return (
++        identities is not None
++        and identities.is_present
++        and identities.value is not None
++        and bool(identities.value)
++        and all(
++            (resolved := _ASSOCIATIVE_TYPE.fullmatch(identity)) is not None
++            and resolved["scope"] is not None
++            for identity in identities.value
++        )
++    )
++
++
++def _variables_by_name(
++    variables: Iterable[Variable], names: Counter[str]
++) -> dict[str, Variable]:
++    leaves = {name.rsplit("::", 1)[-1] for name in names}
++    result: dict[str, Variable] = {}
++    ambiguous: set[str] = set()
++    for variable in variables:
++        if variable.name not in leaves:
++            continue
++        name = _strip_abi_tag_suffixes(
++            qualified_variable_name(
++                variable.entity_id, variable.name, mangled=variable.mangled
++            )
++        )
++        if name not in names:
++            continue
++        if name in result:
++            ambiguous.add(name)
++        result[name] = variable
++    return {
++        name: var
++        for name, var in result.items()
++        if name not in ambiguous and _is_associative_object(var)
++    }
++
++
++def _compound_initializer(value: str | None) -> bool:
++    return value is not None and (_is_expr_fingerprint(value) or "{" in value)
++
++
++def classify_associative_initializers(
++    changes: list[Change], old: Iterable[Variable], new: Iterable[Variable]
++) -> list[Change]:
++    """Use the declaration when both sides observed the same container object.
++
++    Older snapshots included these objects among constants. A different
++    expression fingerprint (Clang) or braced initializer (CastXML) is
++    evidence of an initializer edit. It provides no evidence that existing
++    source or binaries fail, or even which elements changed.
++    """
++    names = Counter(c.symbol for c in changes if c.kind is ChangeKind.CONSTANT_CHANGED)
++    if not names:
++        return changes
++    before, after = _variables_by_name(old, names), _variables_by_name(new, names)
++    for index, change in enumerate(changes):
++        if change.kind is not ChangeKind.CONSTANT_CHANGED or names[change.symbol] != 1:
++            continue
++        previous, current = before.get(change.symbol), after.get(change.symbol)
++        if (
++            previous is not None
++            and current is not None
++            and previous.mangled == current.mangled
++            and _compound_initializer(change.old_value)
++            and _compound_initializer(change.new_value)
++        ):
++            changes[index] = make_change(
++                ChangeKind.VAR_VALUE_CHANGED,
++                symbol=current.mangled,
++                qualified_name=change.symbol,
++                entity_id=current.entity_id,
++                name=qualified_variable_name(
++                    current.entity_id, current.name, mangled=current.mangled
++                ),
++                old=repr(change.old_value),
++                new=repr(change.new_value),
++                old_value=change.old_value,
++                new_value=change.new_value,
++            )
++    return changes
+diff --git a/abicheck/compare/sycl_aspects.py b/abicheck/compare/sycl_aspects.py
+new file mode 100644
+index 000000000..e7f3aa6fa
+--- /dev/null
++++ b/abicheck/compare/sycl_aspects.py
+@@ -0,0 +1,112 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Compare launch requirements across DPC++ aspect-number layouts."""
++
++from __future__ import annotations
++
++from typing import Any
++
++from ..model.sycl_aspect_layout import AspectLayout
++
++# Stable in both DPC++ sycl/info/aspects.def layouts.
++_COMMON = {
++    1: "cpu",
++    2: "gpu",
++    3: "accelerator",
++    4: "custom",
++    5: "fp16",
++    6: "fp64",
++    9: "image",
++    10: "online_compiler",
++    11: "online_linker",
++    12: "queue_profiling",
++    13: "usm_device_allocations",
++    14: "usm_host_allocations",
++    15: "usm_shared_allocations",
++    17: "usm_system_allocations",
++}
++# The older layout kept enum slots for removed extensions.
++_RENUMBERED = {
++    AspectLayout.ONEAPI_2025_3: {
++        25: "ext_intel_mem_channel",
++        26: "usm_atomic_host_allocations",
++        27: "usm_atomic_shared_allocations",
++        28: "atomic64",
++        29: "ext_intel_device_info_uuid",
++        32: "host_debuggable",
++        40: "emulated",
++    },
++    AspectLayout.ONEAPI_2026_2: {
++        25: "usm_atomic_host_allocations",
++        26: "usm_atomic_shared_allocations",
++        27: "atomic64",
++        28: "ext_intel_device_info_uuid",
++        31: "host_debuggable",
++        38: "emulated",
++    },
++}
++
++Aspect = str | tuple[int, AspectLayout | None]
++_STABLE_NAMES = frozenset(_COMMON.values())
++
++
++def stamp_default_layout(
++    rows: list[dict[str, Any]], layout: AspectLayout | None
++) -> list[dict[str, Any]]:
++    """Supply container provenance only for images without their own stamp."""
++    if layout is None:
++        return rows
++    return [
++        row if "aspect_layout" in row else {**row, "aspect_layout": [int(layout)]}
++        for row in rows
++    ]
++
++
++def aspect_layout(row: dict[str, Any]) -> AspectLayout | None:
++    layout = row.get("aspect_layout")
++    if (
++        isinstance(layout, list)
++        and len(layout) == 1
++        and type(layout[0]) is int
++        and layout[0] in AspectLayout._value2member_map_
++    ):
++        return AspectLayout(layout[0])
++    return None
++
++
++def decode_aspect(number: int, layout: AspectLayout | None) -> Aspect:
++    if (name := _COMMON.get(number)) is not None:
++        return name
++    if layout is not None and (name := _RENUMBERED[layout].get(number)) is not None:
++        return name
++    return number, layout
++
++
++def describe_added_aspects(
++    old: set[Aspect] | None,
++    new: set[Aspect] | None,
++    old_layouts: set[AspectLayout | None],
++) -> tuple[str, str] | None:
++    if old is None or new is None:
++        return None
++    # An opaque requirement on an unversioned image could be one of the
++    # renumbered aspects. The stable names remain comparable.
++    old_unversioned = any(isinstance(item, tuple) and item[1] is None for item in old)
++    if not any(
++        (item in _STABLE_NAMES or not old_unversioned)
++        if isinstance(item, str)
++        else item[1] is not None and old_layouts == {item[1]}
++        for item in new - old
++    ):
++        return None
++
++    def names(items: set[Aspect]) -> str:
++        return (
++            ", ".join(
++                sorted(
++                    {item if isinstance(item, str) else str(item[0]) for item in items}
++                )
++            )
++            or "none"
++        )
++
++    return names(old), names(new)
+diff --git a/abicheck/compare/sycl_images.py b/abicheck/compare/sycl_images.py
+index f982eebc5..9f37f7fe9 100644
+--- a/abicheck/compare/sycl_images.py
++++ b/abicheck/compare/sycl_images.py
+@@ -5,6 +5,8 @@ from ..diff_helpers import make_change
+ from ..model.change import Change
+ from ..model.change_catalog.kinds import ChangeKind
+ from ..model.elf_facts import ElfMetadata
++from ..model.snapshot import AbiSnapshot
++from ..model.sycl_aspect_layout import AspectLayout, producer_aspect_layout
+ 
+ _LEGACY_FORMAT = {
+     "Zstd+ELF": "ELF",
+@@ -69,8 +71,21 @@ def compare_sycl_images(old: ElfMetadata, new: ElfMetadata) -> list[Change]:
+     return []
+ 
+ 
+-def compare_sycl(old: ElfMetadata, new: ElfMetadata) -> list[Change]:
++def _container_aspect_layout(snapshot: AbiSnapshot) -> AspectLayout | None:
++    if snapshot.build_mode is None:
++        return None
++    comment = snapshot.build_mode.provenance.raw_comment or ""
++    return producer_aspect_layout(comment.splitlines())[1]
++
++
++def compare_sycl(old: AbiSnapshot, new: AbiSnapshot) -> list[Change]:
+     """Image inventory changes, then kernel launch-requirement changes."""
+     from .sycl_kernels import compare_sycl_kernels
+ 
+-    return compare_sycl_images(old, new) + compare_sycl_kernels(old, new)
++    assert old.elf is not None and new.elf is not None
++    return compare_sycl_images(old.elf, new.elf) + compare_sycl_kernels(
++        old.elf,
++        new.elf,
++        old_layout=_container_aspect_layout(old),
++        new_layout=_container_aspect_layout(new),
++    )
+diff --git a/abicheck/compare/sycl_kernels.py b/abicheck/compare/sycl_kernels.py
+index 2dd9898ae..15c0e3ecd 100644
+--- a/abicheck/compare/sycl_kernels.py
++++ b/abicheck/compare/sycl_kernels.py
+@@ -16,35 +16,19 @@ from ..diff_helpers import make_change
+ from ..model.change import Change
+ from ..model.change_catalog.kinds import ChangeKind
+ from ..model.elf_facts import ElfMetadata
++from ..model.sycl_aspect_layout import AspectLayout
++from .sycl_aspects import (
++    aspect_layout,
++    decode_aspect,
++    describe_added_aspects,
++    stamp_default_layout,
++)
+ from .sycl_linkage import compare_sycl_linkage
+ from .sycl_specialization_defaults import aggregate_default_changes, default_change
+ 
+ _WG = "reqd_work_group_size"
+ _WG_DIM = "work_group_num_dim"
+ _SG = "reqd_sub_group_size"
+-# DPC++ ``sycl/info/aspects.def`` values of the SYCL 2020 aspects; another
+-# value is shown as its number.
+-_ASPECTS = {
+-    1: "cpu",
+-    2: "gpu",
+-    3: "accelerator",
+-    4: "custom",
+-    5: "fp16",
+-    6: "fp64",
+-    9: "image",
+-    10: "online_compiler",
+-    11: "online_linker",
+-    12: "queue_profiling",
+-    13: "usm_device_allocations",
+-    14: "usm_host_allocations",
+-    15: "usm_shared_allocations",
+-    17: "usm_system_allocations",
+-    25: "usm_atomic_host_allocations",
+-    26: "usm_atomic_shared_allocations",
+-    27: "atomic64",
+-    31: "host_debuggable",
+-    38: "emulated",
+-}
+ 
+ 
+ # A kernel a consumer can name: ``get_kernel_id<Name>()`` needs a type the
+@@ -69,10 +53,6 @@ def _nameable(kernel: str) -> bool:
+     return not kernel.startswith(_UNNAMEABLE)
+ 
+ 
+-def _names(aspects: set[int]) -> str:
+-    return ", ".join(_ASPECTS.get(a, str(a)) for a in sorted(aspects)) or "none"
+-
+-
+ def _by_kernel(
+     rows: list[dict[str, Any]], *, terminated: bool
+ ) -> dict[str, list[dict[str, Any]]]:
+@@ -88,13 +68,15 @@ def _by_kernel(
+ 
+ 
+ def _launch_requirements(rows: list[dict[str, Any]]) -> dict[str, Any]:
+-    req: dict[str, Any] = {"aspects": set()}
++    req: dict[str, Any] = {"aspects": set(), "aspect_layouts": set()}
+     for row in rows:
+         aspects = row.get("aspects", [])
+         if aspects is None:
+             req["aspects"] = None
+         elif req["aspects"] is not None:
+-            req["aspects"].update(aspects)
++            layout = aspect_layout(row)
++            req["aspect_layouts"].add(layout)
++            req["aspects"].update(decode_aspect(number, layout) for number in aspects)
+         for key in (_WG, _SG):
+             if key in row and req.get(key, ()) is not None:
+                 value = row[key]
+@@ -188,11 +170,23 @@ def _changed_launch_sizes(
+     return before, after
+ 
+ 
+-def compare_sycl_kernels(old: ElfMetadata, new: ElfMetadata) -> list[Change]:
++def compare_sycl_kernels(
++    old: ElfMetadata,
++    new: ElfMetadata,
++    *,
++    old_layout: AspectLayout | None = None,
++    new_layout: AspectLayout | None = None,
++) -> list[Change]:
+     old_props = old.sycl_kernel_requirements
+     new_props = new.sycl_kernel_requirements
+-    before = _by_kernel(old_props or [], terminated=old.sycl_entry_points is not None)
+-    after = _by_kernel(new_props or [], terminated=new.sycl_entry_points is not None)
++    before = _by_kernel(
++        stamp_default_layout(old_props or [], old_layout),
++        terminated=old.sycl_entry_points is not None,
++    )
++    after = _by_kernel(
++        stamp_default_layout(new_props or [], new_layout),
++        terminated=new.sycl_entry_points is not None,
++    )
+     gone = _removed_kernels(old, new, before.keys() - after.keys())
+     changes = [
+         make_change(ChangeKind.SYCL_KERNEL_REMOVED, symbol=k)
+@@ -233,11 +227,8 @@ def _compare_launch_requirements(
+     changes = []
+     for target, o, n in _launch_pairs(old, new):
+         target_detail = f" on {target}" if target else ""
+-        old_aspects, new_aspects = o["aspects"], n["aspects"]
+-        if (
+-            old_aspects is not None
+-            and new_aspects is not None
+-            and new_aspects - old_aspects
++        if aspects := describe_added_aspects(
++            o["aspects"], n["aspects"], o["aspect_layouts"]
+         ):
+             changes.append(
+                 make_change(
+@@ -245,8 +236,8 @@ def _compare_launch_requirements(
+                     symbol=kernel,
+                     detail=target_detail,
+                     field_name=target,
+-                    old=_names(old_aspects),
+-                    new=_names(new_aspects),
++                    old=aspects[0],
++                    new=aspects[1],
+                 )
+             )
+         previous, added = _changed_launch_sizes(o, n)
+diff --git a/abicheck/diff_platform.py b/abicheck/diff_platform.py
+index a35f21b37..58442d15c 100644
+--- a/abicheck/diff_platform.py
++++ b/abicheck/diff_platform.py
+@@ -194,7 +194,7 @@ def _diff_elf(old: AbiSnapshot, new: AbiSnapshot) -> list[Change]:
+     o, n = old.elf, new.elf
+     if o is None or n is None:
+         return []
+-    changes = compare_sycl(o, n)
++    changes = compare_sycl(old, new)
+     changes.extend(_diff_elf_dynamic_section(o, n))
+     # Emit version-node removals first so they win cross-detector deduplication.
+     changes.extend(detect_version_node_changes(o, n))
+diff --git a/abicheck/diff_symbols.py b/abicheck/diff_symbols.py
+index f7948ee6c..7685640ec 100644
+--- a/abicheck/diff_symbols.py
++++ b/abicheck/diff_symbols.py
+@@ -23,6 +23,7 @@ from typing import Any
+ 
+ from .compare import export_transition as _export_transition
+ from .compare.callable_parameter_spellings import member_pointer_qualifier_spellings
++from .compare.constant_initializers import classify_associative_initializers
+ from .compare.constants import constant_index_pair, diff_constants
+ from .compare.declaration_facts import (
+     access_changes,
+@@ -1209,43 +1210,33 @@ def _diff_param_va_list(old: AbiSnapshot, new: AbiSnapshot) -> list[Change]:
+ 
+ @registry.detector("constants")
+ def _diff_constants(old: AbiSnapshot, new: AbiSnapshot) -> list[Change]:
+-    """The constant family, migrated onto the ``SemanticIR`` read index
+-    (ADR-063 Phase 6B's second checker cutover -- see ``compare/
+-    constants.py``'s own docstring for why constants went second).
+-
+-    What stays here is only the *comparison-level* half: the header-tier
+-    gate (``AbiSnapshot.constants`` is empty, not merely absent, whenever
+-    either side wasn't parsed from headers -- comparing would report every
+-    constant as removed/added), which raw map the pair trusts (there is
+-    only one legacy collection here, unlike typedefs' alias-map choice), and
+-    the fingerprint-comparison-reliability predicate
+-    (``constant_value_fingerprint_comparison_unreliable``, closed over both
+-    snapshots -- see that function's own docstring for why a pre-
+-    stabilization direct-clang fingerprint can't be trusted against a fresh
+-    one). Detection itself moved to ``compare.constants.diff_constants``,
+-    which reads only through :class:`~abicheck.model.semantic_ir_index.
+-    SemanticIRIndex` and is forbidden by ``scripts/semantic_ir_cutover.py``
+-    from touching a legacy constant collection at all.
+-
+-    ``constant_index_pair`` decides each side of the comparison
+-    independently (ADR-063 Track T3): a side with a real ``SemanticIR``
+-    reads it directly, with no legacy index built or adjudicated against for
+-    that side, and a side with none reads through the legacy adapter's
+-    projection of its own flat ``constants`` collection.
+-
+-    Resolved pack-index values are passed separately so an older snapshot
+-    can still use the captured expression in a comparison.
+-    Enumerator import removals require two observed header scopes.
++    """Compare captured header constants and classify object initializers.
++
++    ``constant_index_pair`` chooses canonical IR or a legacy adapter per
++    side. The raw maps remain fallback evidence for initializer spelling,
++    gated by the backend/generation predicate, and paired evaluated results
++    take precedence.
++
++    A snapshot without header evidence has no observed constant inventory.
++    Requiring two header surfaces prevents a missing scan from turning all
++    constants on the other side into additions or removals. The enumerator
++    import detector shares that requirement.
++
++    The legacy constant inventory includes initializers of associative
++    container objects. Their declaration and changed initializer give the
++    variable value detector's compatible finding. The type, alignment and
++    symbol detectors still judge changes to the variable's ABI independently.
+     """
+     if not both_header_aware(old, new):
+         return []
++    old_decls, new_decls = old.declarations, new.declarations
+     old_index, new_index = constant_index_pair(
+         old,
+         new,
+-        old_constants=old.declarations.constants,
+-        new_constants=new.declarations.constants,
++        old_constants=old_decls.constants,
++        new_constants=new_decls.constants,
+     )
+-    return diff_constants(
++    changes = diff_constants(
+         old_index,
+         new_index,
+         pack_index_values=(
+@@ -1259,8 +1250,11 @@ def _diff_constants(old: AbiSnapshot, new: AbiSnapshot) -> list[Change]:
+                 )
+             )
+         ),
+-        old_constants=old.declarations.constants,
+-        new_constants=new.declarations.constants,
++        old_constants=old_decls.constants,
++        new_constants=new_decls.constants,
++    )
++    return classify_associative_initializers(
++        changes, old_decls.variables, new_decls.variables
+     ) + enum_import_changes(old, new)
+ 
+ 
+diff --git a/abicheck/extract/sycl_aspect_provenance.py b/abicheck/extract/sycl_aspect_provenance.py
+new file mode 100644
+index 000000000..ccae57e89
+--- /dev/null
++++ b/abicheck/extract/sycl_aspect_provenance.py
+@@ -0,0 +1,51 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Inspect explicit producer stamps in a device image's own metadata."""
++
++from __future__ import annotations
++
++import struct
++from collections.abc import Iterator
++from io import BytesIO
++
++from elftools.common.exceptions import ELFError
++from elftools.elf.elffile import ELFFile
++
++from ..model.sycl_aspect_layout import AspectLayout, producer_aspect_layout
++from .sycl_image_payload import read_elf_image_section
++from .sycl_spirv_arguments import _FUNCTION, _instructions, _spirv_order, _spirv_string
++
++_MODULE_PROCESSED = 330
++_MAX_STAMP_BYTES = 1 << 16
++_MAX_ELF_SECTIONS = 8192
++
++
++def _spirv_stamps(data: bytes, order: str) -> Iterator[str]:
++    for op, begin, end in _instructions(data, order):
++        if op == _FUNCTION:
++            break
++        if op == _MODULE_PROCESSED and end - begin <= _MAX_STAMP_BYTES:
++            yield _spirv_string(data[begin:end], order)
++
++
++def image_aspect_layout(payload: bytes) -> tuple[bool, AspectLayout | None]:
++    """Read producer metadata when the image supplies it."""
++    try:
++        if (order := _spirv_order(payload)) is not None:
++            return producer_aspect_layout(_spirv_stamps(payload, order))
++        if payload.startswith(b"\x7fELF"):
++            elf = ELFFile(BytesIO(payload))
++            if not 0 < elf.num_sections() <= _MAX_ELF_SECTIONS:
++                return False, None
++            comment = read_elf_image_section(
++                elf,
++                payload,
++                ".comment",
++                "SHT_PROGBITS",
++                _MAX_STAMP_BYTES,
++            )
++            return producer_aspect_layout(
++                comment.decode("ascii", "replace").split("\0")
++            )
++    except (ELFError, IndexError, ValueError, struct.error):
++        return False, None
++    return False, None
+diff --git a/abicheck/extract/sycl_properties.py b/abicheck/extract/sycl_properties.py
+index 9a7f939bf..ab6f59e62 100644
+--- a/abicheck/extract/sycl_properties.py
++++ b/abicheck/extract/sycl_properties.py
+@@ -27,6 +27,7 @@ from elftools.elf.relocation import RelocationSection, RelrRelocationSection
+ 
+ from ..model.elf_facts import SyclSpecMemberDefault
+ from .elf_bulk_entries import relocations_of
++from .sycl_aspect_provenance import image_aspect_layout
+ from .sycl_cuda_arguments import CUDA_TARGET, is_cuda_fatbinary, read_cuda_arguments
+ from .sycl_image_payload import MAX_IMAGE_BYTES, ZSTD_MAGIC, decompress_sycl_payload
+ from .sycl_opencl_cpu_arguments import is_opencl_cpu_header, read_opencl_cpu_arguments
+@@ -348,6 +349,10 @@ def _read_image_evidence(
+     )
+     if compressed and payload is not None:
+         payload = decompress_sycl_payload(payload)
++    if payload and row.get("aspects"):
++        stamped, layout = image_aspect_layout(payload)
++        if stamped:
++            row["aspect_layout"] = [int(layout)] if layout is not None else None
+     decoded_header = (payload or header)[:20]
+     if target == CUDA_TARGET:
+         row["kernel_arguments"] = _cuda_image_arguments(payload, kernels)
+diff --git a/abicheck/model/change_catalog/symbols_1.py b/abicheck/model/change_catalog/symbols_1.py
+index 378fc9f53..c4db5f105 100644
+--- a/abicheck/model/change_catalog/symbols_1.py
++++ b/abicheck/model/change_catalog/symbols_1.py
+@@ -151,7 +151,7 @@ SYMBOLS_ENTRIES_1: list[ChangeKindMeta] = [
+         "its name collides with an identifier a consumer already "
+         "declares at the same scope — an ordinary redeclaration/"
+         "ambiguity error, not a macro textual-substitution hazard.",
+-        description_template="New preprocessor constant: {name}",
++        description_template="New header constant: {name}",
+         entity=_ENT.VARIABLE,
+         contract_subject=_CS.DECLARATION,
+         operation=_OP.ADDED,
+@@ -177,7 +177,7 @@ SYMBOLS_ENTRIES_1: list[ChangeKindMeta] = [
+         "using its value, it reads the new value at load time "
+         "(through the exported symbol) instead of keeping the old "
+         "one until recompiled.",
+-        description_template="Preprocessor constant value changed: {name} ({old} → {new})",
++        description_template="Header constant value changed: {name} ({old} → {new})",
+         entity=_ENT.VARIABLE,
+         contract_subject=_CS.DECLARATION,
+         operation=_OP.MODIFIED,
+@@ -202,7 +202,7 @@ SYMBOLS_ENTRIES_1: list[ChangeKindMeta] = [
+         "symbol, whose removal breaks an already-linked consumer "
+         "resolving that symbol at load time the same way a removed "
+         "function or variable would.",
+-        description_template="Preprocessor constant removed: {name}",
++        description_template="Header constant removed: {name}",
+         entity=_ENT.VARIABLE,
+         contract_subject=_CS.DECLARATION,
+         operation=_OP.REMOVED,
+diff --git a/abicheck/model/change_catalog/types_2.py b/abicheck/model/change_catalog/types_2.py
+index 14e6146e0..de3e2206d 100644
+--- a/abicheck/model/change_catalog/types_2.py
++++ b/abicheck/model/change_catalog/types_2.py
+@@ -627,7 +627,7 @@ TYPES_ENTRIES_2: list[ChangeKindMeta] = [
+         "not an ABI break, and old binaries that inlined the old "
+         "value via constant propagation keep using it until "
+         "recompiled.",
+-        description_template="Global data value changed: {name} ({old} → {new})",
++        description_template="Global data initializer changed: {name} ({old} → {new})",
+         entity=_ENT.VARIABLE,
+         contract_subject=_CS.DECLARATION,
+         operation=_OP.MODIFIED,
+diff --git a/abicheck/model/sycl_aspect_layout.py b/abicheck/model/sycl_aspect_layout.py
+new file mode 100644
+index 000000000..db96f2583
+--- /dev/null
++++ b/abicheck/model/sycl_aspect_layout.py
+@@ -0,0 +1,37 @@
++# SPDX-License-Identifier: Apache-2.0
++"""DPC++ aspect numbering used by the compiler that wrote the image."""
++
++from __future__ import annotations
++
++import re
++from collections.abc import Iterable
++from enum import IntEnum
++
++
++class AspectLayout(IntEnum):
++    # Persisted as an integer in the kernel requirements row.
++    ONEAPI_2025_3 = 1
++    ONEAPI_2026_2 = 2
++
++
++_INTEL_PRODUCER = re.compile(
++    r"Intel\(R\) oneAPI DPC\+\+/C\+\+ Compiler (\d+\.\d+)\.\d+\b"
++)
++_RELEASE_LAYOUTS = {
++    "2025.3": AspectLayout.ONEAPI_2025_3,
++    "2026.2": AspectLayout.ONEAPI_2026_2,
++}
++
++
++def producer_aspect_layout(strings: Iterable[str]) -> tuple[bool, AspectLayout | None]:
++    """Identify a layout if all Intel DPC++ producer stamps agree on it.
++
++    Multiple patch releases of a single layout can occur in a linked ELF.
++    Mixed or unrecognized releases cannot identify an image's numbering.
++    """
++    layouts = {
++        _RELEASE_LAYOUTS.get(match[1])
++        for value in strings
++        if (match := _INTEL_PRODUCER.match(value.strip())) is not None
++    }
++    return bool(layouts), next(iter(layouts)) if len(layouts) == 1 else None
+diff --git a/abicheck/policy/admitted_templates.py b/abicheck/policy/admitted_templates.py
+index 7d2a86305..9e6d7dedb 100644
+--- a/abicheck/policy/admitted_templates.py
++++ b/abicheck/policy/admitted_templates.py
+@@ -8,16 +8,33 @@ the template it instantiates -- so accounting never calls an admitted export
+ 
+ from __future__ import annotations
+ 
++from collections.abc import Iterator
++from contextlib import contextmanager
+ from typing import TYPE_CHECKING
+ 
++from ..model.execution_cache import request_key
++from ..model.execution_cache_scoped import ScopedCache
++
+ if TYPE_CHECKING:
+     from ..model.snapshot import AbiSnapshot
+ 
++_TEMPLATES = ScopedCache("abicheck.policy.admitted_templates")
++
++
++@contextmanager
++def admitted_template_scope() -> Iterator[None]:
++    """Share the admitted export map for the lifetime of export accounting."""
++    with _TEMPLATES.scope():
++        yield
++
+ 
+ def admitted_template_map(snapshot: AbiSnapshot) -> dict[str, str]:
+     """Each admitted export with its public template; empty without
+     header provenance."""
+-    from .public_surface_closure import resolve_public_surface
+-    from .public_template_instantiations import admitted_template_exports
++    from .public_surface_closure import resolve_admitted_template_exports
+ 
+-    return admitted_template_exports(snapshot, resolve_public_surface(snapshot))
++    return _TEMPLATES.get_or_compute(
++        request_key(name="admitted_template_map", subject=id(snapshot)),
++        lambda: resolve_admitted_template_exports(snapshot),
++        pin=snapshot,
++    )
+diff --git a/abicheck/policy/detector_kind_map.py b/abicheck/policy/detector_kind_map.py
+index 57535db98..36e5ebdb6 100644
+--- a/abicheck/policy/detector_kind_map.py
++++ b/abicheck/policy/detector_kind_map.py
+@@ -47,7 +47,12 @@ DETECTOR_KINDS: Mapping[str, frozenset[str]] = MappingProxyType(
+         ),
+         "const_overloads": frozenset({"removed_const_overload"}),
+         "constants": frozenset(
+-            {"constant_added", "constant_changed", "constant_removed"}
++            {
++                "constant_added",
++                "constant_changed",
++                "constant_removed",
++                "var_value_changed",
++            }
+         ),
+         "ctor_overload_ambiguity": frozenset({"ctor_overload_ambiguity_risk"}),
+         "dwarf": frozenset(
+diff --git a/abicheck/policy/public_surface_closure.py b/abicheck/policy/public_surface_closure.py
+index 671c32d63..8a6a320bc 100644
+--- a/abicheck/policy/public_surface_closure.py
++++ b/abicheck/policy/public_surface_closure.py
+@@ -132,7 +132,10 @@ from .public_surface_index import (
+     _record_origin,
+     _symbol_keys,
+ )
+-from .public_template_instantiations import admit_public_template_instantiations
++from .public_template_instantiations import (
++    admit_public_template_instantiations,
++    admitted_template_exports,
++)
+ 
+ if TYPE_CHECKING:
+     from ..model.declarations import Function, Variable
+@@ -785,6 +788,13 @@ def resolve_public_surface(snapshot: AbiSnapshot) -> PublicSurface:
+     return admit_public_template_instantiations(snapshot, surface)
+ 
+ 
++def resolve_admitted_template_exports(snapshot: AbiSnapshot) -> dict[str, str]:
++    """Resolve the admission map against the surface before admission."""
++    return admitted_template_exports(
++        snapshot, _resolve_public_surface_from_snapshot(snapshot)
++    )
++
++
+ # ``type_reachability.directly_referenced_stdlib_types()`` is deliberately not
+ # migrated here: it would add a ``policy -> extract`` edge through
+ # ``diff_cxx_rules.py``/``type_reachability_spelling.py``. A named follow-up.
 diff --git a/abicheck/qualified_name_segments_walk.py b/abicheck/qualified_name_segments_walk.py
-index e3a0a2201..580845ca6 100644
+index e3a0a2201..ed67c6b56 100644
 --- a/abicheck/qualified_name_segments_walk.py
 +++ b/abicheck/qualified_name_segments_walk.py
-@@ -333,10 +333,10 @@ def _walk_rewrite_strings(
+@@ -333,10 +333,14 @@ def _walk_rewrite_strings(
                  value[i] = new_item
          return value
      if isinstance(value, tuple):
 -        return tuple(
--            _walk_rewrite_strings(item, rewrite, field_name=field_name)
--            for item in value
--        )
-+        rewritten = tuple(_walk_rewrite_strings(item, rewrite, field_name=field_name) for item in value)
-+        if hasattr(type(value), "_fields"):
-+            return type(value)(*rewritten)
-+        return rewritten
++        rewritten_items = tuple(
+             _walk_rewrite_strings(item, rewrite, field_name=field_name)
+             for item in value
+         )
++        # Named tuples such as DirectBase carry a typed interface.
++        if hasattr(value, "_make"):
++            return value._make(rewritten_items)
++        return rewritten_items
      if isinstance(value, dict):
          rewritten: dict[object, object] = {}
          changed = False
+diff --git a/abicheck/storage/generation_fingerprints.json b/abicheck/storage/generation_fingerprints.json
+index 0a83d517c..58edd4a68 100644
+--- a/abicheck/storage/generation_fingerprints.json
++++ b/abicheck/storage/generation_fingerprints.json
+@@ -266,13 +266,14 @@
+       "abicheck/extract/semantic_normalizer_template_args.py": "9e07ae6b02395411ad22cbd02e2acbe3f9d70b5a33283b606a9296ba9d55b1b2",
+       "abicheck/extract/stdlib_local_origin.py": "c489a6ff7e3e66f09f9f50835d7a2e909bb77b8c86ea7571e15d1b15bee216a7",
+       "abicheck/extract/surface_fact_producers.py": "3a6c9b3a355342de1f4658a2154f9769dde9c1165dd7b90aba7d449f5f6b7cda",
++      "abicheck/extract/sycl_aspect_provenance.py": "85bd1aca0b7ba22a64684aba2497326d505415ec6f13856f241751714b57e644",
+       "abicheck/extract/sycl_cuda_arguments.py": "777950f6076909f1673ba2d9b8e8184668dcec52269c473a2662d05434f023a0",
+       "abicheck/extract/sycl_hcf.py": "e04dd70d90033121f550fa37a417d2cca2766d8750a05dc7caf0e6b97491bacc",
+       "abicheck/extract/sycl_image_payload.py": "ed6ef6cb556d685c46c3b9fe03585775f1ed57361e9e37a0642a91dddd45845d",
+       "abicheck/extract/sycl_images.py": "9b166df7742d15ea48f4d575a6686c7e56aa72ab9351014f19c138b9d4de4c2e",
+       "abicheck/extract/sycl_offload_binary.py": "1ec20ada4f0c970b6119eb6b543e83176b7a02e0d3d330a13f96b735ebc8b9fb",
+       "abicheck/extract/sycl_opencl_cpu_arguments.py": "f53ed3f5f2c334e9a3bec7ba679ac0f7ae61153ef241ea96d7e3454243f9aebe",
+-      "abicheck/extract/sycl_properties.py": "d649e941344a768afd250b9b52924ae15062472c08384223e48986690e0e1342",
++      "abicheck/extract/sycl_properties.py": "e4f24c87b04e6406beca9891bf4aa501dd751a8e117d38a228c6c343ba26f9a4",
+       "abicheck/extract/sycl_runtime_versions.py": "33627d1269b241a9d55f9f177e501bd9ce066697202ab38ed8b4c0db2a3a89b2",
+       "abicheck/extract/sycl_spirv_arguments.py": "3c66d9addf38f7a47ef389e9880a23ac0d1b16ae5834ceeb8a1fd488eb5f22fe",
+       "abicheck/extract/sycl_spirv_linkage.py": "c584dff456f26c048c37ebff2c338dca6f209daec1174021811d324af66da08b",
+@@ -292,6 +293,7 @@
+       "abicheck/model/arithmetic_type_spellings.py": "790e6049cf5607e20d987d2151bacc4ba331f76e24c486b0305102f79f4ae726",
+       "abicheck/model/callback_noexcept.py": "0c6c6b3bdb93761c06dd3a48bbabbdd10c8bdbbe6714fca832b8b563114a7bff",
+       "abicheck/model/member_pointer_reference.py": "75e397b1ed266f6061bc8a4e2f554be50205bb0bd717b976332462e4b13de3e9",
++      "abicheck/model/sycl_aspect_layout.py": "2abbdc2596713cec29809f34e8cc4f055837cefd4911e6299d9915985f349ee9",
+       "abicheck/pdb_metadata.py": "d9e3674206483d001ebfd2853748b657a33d1f36cf9c99d63ed4c7a9669cf353",
+       "abicheck/pdb_model.py": "c42cf25e4e3bd4d098575989cec9de94ab9795e171dde08e7b9a93d155a7ebe8",
+       "abicheck/pdb_parser.py": "cfcb071ded9843b10834a236b6d61ca2db9522fb6d18d535a0f3861cb8a6caf6",
+@@ -306,9 +308,9 @@
+       "abicheck/workflows/dump/native.py": "8e1c0005a54d645541297dbdae76a7fa9641abaa1ffc54c565b5a917a41f6bb2",
+       "abicheck/workflows/dump/pe.py": "07cebaa353760a43aab0c8b39635bc1d2bf02e836b7dc4d402bf80e93bbdc0d8"
+     },
+-    "fingerprint": "2a00c9591a886d8813c33e5ad3daa16ac34b2525c2ecfcf98a448329e83bcb0c",
+-    "generation": 140,
+-    "reason": "Preserve unknown SYCL launch rank when the device image omits its dimension property"
++    "fingerprint": "73007de1322158f220142fbee67cc6e8e200c4375fb11845b8bd5b2d415ccbfc",
++    "generation": 141,
++    "reason": "Capture aspect numbering from DPC++ device image producer metadata"
+   },
+   "resolver": {
+     "files": {
+diff --git a/abicheck/storage/generation_scope.py b/abicheck/storage/generation_scope.py
+index e0cc03099..e4e97c220 100644
+--- a/abicheck/storage/generation_scope.py
++++ b/abicheck/storage/generation_scope.py
+@@ -97,6 +97,8 @@ EXTRACTOR_EXTRA_FILES: tuple[str, ...] = (
+     "model/callback_noexcept.py",
+     # Both header readers use this grammar to recover exact member-pointer types.
+     "model/member_pointer_reference.py",
++    # The DPC++ producer stamp determines the per-image aspect layout fact.
++    "model/sycl_aspect_layout.py",
+ )
+ 
+ #: A module whose file stem contains one of these words is resolver-named and
+diff --git a/abicheck/storage/generation_spelling_rows.py b/abicheck/storage/generation_spelling_rows.py
+index 3b4c273c0..06547e268 100644
+--- a/abicheck/storage/generation_spelling_rows.py
++++ b/abicheck/storage/generation_spelling_rows.py
+@@ -755,9 +755,7 @@ SPELLING_MIGRATIONS: Mapping[int, GenerationSpellingChange] = {
+     ),
+     99: GenerationSpellingChange("PE data exports become variables; re-dump for kind."),
+     100: GenerationSpellingChange("Optional ELF VMI base access; no rewrite."),
+-    101: GenerationSpellingChange(
+-        "Re-dump for GCC va_list/throws, GNU null contracts, DWARF char encoding and packed C layout."
+-    ),
++    101: GenerationSpellingChange("GCC va_list/throws/null, DWARF chars, C packing."),
+     102: GenerationSpellingChange("Re-dump for legacy DWARF bit offsets."),
+     103: GenerationSpellingChange("ELF single-base RTTI and Clang specializations."),
+     104: GenerationSpellingChange("Re-dump for embedded SPIR-V target evidence."),
+@@ -797,4 +795,5 @@ SPELLING_MIGRATIONS: Mapping[int, GenerationSpellingChange] = {
+     138: GenerationSpellingChange("Re-dump for CastXML header call traits."),
+     139: GenerationSpellingChange("Re-dump for consistent bound header identities."),
+     140: GenerationSpellingChange("SYCL kernel facts and AdaptiveCpp header ASTs."),
++    141: GenerationSpellingChange("Capture DPC++ image aspect numbering."),
+ }
+diff --git a/abicheck/workflows/cross_source_hygiene.py b/abicheck/workflows/cross_source_hygiene.py
+index 880fbf35a..00556f19b 100644
+--- a/abicheck/workflows/cross_source_hygiene.py
++++ b/abicheck/workflows/cross_source_hygiene.py
+@@ -306,9 +306,10 @@ def cross_source_findings(
+     export state one answer.
+     """
+     from ..buildsource.export_account_decision import accounting_scope
++    from ..policy.admitted_templates import admitted_template_scope
+     from .export_existence_wording import describe_export_existence
+ 
+-    with accounting_scope():
++    with accounting_scope(), admitted_template_scope():
+         if old is None:
+             return compute_candidate_cross_source_findings(new)
+         found = compute_cross_source_evolution(old, new)
 diff --git a/abicheck/workflows/export_existence_wording.py b/abicheck/workflows/export_existence_wording.py
-index 63ed35d22..61f6b4eb4 100644
+index 63ed35d22..6fd928514 100644
 --- a/abicheck/workflows/export_existence_wording.py
 +++ b/abicheck/workflows/export_existence_wording.py
-@@ -162,6 +162,7 @@ def describe_export_existence(
+@@ -38,6 +38,7 @@ from collections.abc import Iterable
+ 
+ from ..buildsource.export_account_decision import (
+     ExportAccount,
++    ExportAccountingContext,
+     account_export,
+     accounting_context,
+ )
+@@ -161,21 +162,24 @@ def describe_export_existence(
+     addition against NEW. A side whose export table was not captured keeps
      the detector's wording -- the detector would not have fired without one.
      """
-     exports: dict[int, frozenset[str] | None] = {}
-+    contexts = {}
+-    exports: dict[int, frozenset[str] | None] = {}
++    contexts: dict[int, ExportAccountingContext | None] = {}
      for change in changes:
          if change.kind not in EXISTENCE_KINDS or not change.symbol:
              continue
-@@ -172,10 +173,9 @@ def describe_export_existence(
-         exported = exports[id(side)]
-         if exported is None:
+         side = old if change.kind in _REMOVED else new
+-        if id(side) not in exports:
++        if id(side) not in contexts:
+             names = default_export_names(side)
+-            exports[id(side)] = None if names is None else frozenset(names)
+-        exported = exports[id(side)]
+-        if exported is None:
++            contexts[id(side)] = (
++                None
++                if names is None
++                else accounting_context(
++                    side, frozenset(names), admitted_template_map(side)
++                )
++            )
++        context = contexts[id(side)]
++        if context is None:
              continue
 -        decision = account_export(
 -            change.symbol,
 -            accounting_context(side, exported, admitted_template_map(side)),
 -        )
-+        if id(side) not in contexts:
-+            contexts[id(side)] = accounting_context(side, exported, admitted_template_map(side))
-+        decision = account_export(change.symbol, contexts[id(side)])
++        decision = account_export(change.symbol, context)
          description = existence_description(
              change, decision, from_headers=side.from_headers
          )
+diff --git a/architecture/debt.yaml b/architecture/debt.yaml
+index 4b26d205f..a547102d7 100644
+--- a/architecture/debt.yaml
++++ b/architecture/debt.yaml
+@@ -487,7 +487,7 @@
+     },
+     {
+       "path": "abicheck/diff_symbols.py",
+-      "baseline_lines": 1292,
++      "baseline_lines": 1286,
+       "target": "compare",
+       "rule": "no_growth",
+       "disposition": "migrate",
+diff --git a/changelog.d/20261208_onedal_comparison_regressions.md b/changelog.d/20261208_onedal_comparison_regressions.md
+new file mode 100644
+index 000000000..5e03265e7
+--- /dev/null
++++ b/changelog.d/20261208_onedal_comparison_regressions.md
+@@ -0,0 +1,6 @@
++### Fixed
++
++- Preserve direct base identities, access and virtual inheritance when normalizing anonymous type spellings.
++- Reuse export accounting and public template admission across findings in one comparison.
++- Compare SYCL launch aspects using device image producer metadata or the host ELF compiler census. Intel oneAPI 2025.3 and 2026.2 encode the same `atomic64` requirement differently.
++- Report changed initializers of standard associative containers as variable value changes. Describe C++ header constants separately from preprocessor macros.
+diff --git a/tests/fixtures/generations/gen140/corpus.json.gz b/tests/fixtures/generations/gen140/corpus.json.gz
+new file mode 100644
+index 0000000000000000000000000000000000000000..e6198950cea43a8a9555ab2b8ea19252d684a7a8
+GIT binary patch
+literal 12275
+zcmV<PFAUHhiwFP!00002|Lt9AbK5x5{wped*vjlEHgA#Iqbl)uc2ko{QnB}#H<Mz4
+zBqVb~ky?^+?49!b_O}}VPf@b0!&WTJ*f9y>Mt9@sMg#b*pZQmGO5AIjW?>TdM?-DU
+z&#0fni%YIa7!faw!u+;B`mOJUF-h4|5RyrpWO?Xk{n4k-kR&Jh9G?5Llx8%}`*(xB
+zHxHv=?breJ=934+_9K!KtY)@$qDe|-S8K<P$Zayu*N#3*lWQ82*r#hJ$)M+Bh~kFn
+z+G+CJ8C|!<chyifhdHZ{rdp1aT8@I+?qRF!J+<l?wb^R5)grB|ty<M2YZ4N@$!T0x
+z31|)K>3=!l5!~#GXr={C(rw#P^r14=9m}#+GWJY+tPZWQp;^8j_?{8?3RRt<jlYg=
+zYPu7sbgb(pQGCVd530OrG<MTG4_)H>G{bW5T3@qUKXSt<nNZQSjjz{v?n3vbAzes&
+zGfUFkO({XL$L^nz+bCggypP=wp5u8Gi9UCyNx<mEPo}dlqNzJ3(=dXr=}&wgYCVZU
+z&%e2GgE@&@C<s2pr=*W#5Krb%LpRGI%l<t65+`3{`~V4NGmKj?H7~JAp=F6>tiEcT
+zXeSEfk&>@2e4io}jrxB(I~(<0{6M{s#62G8rRsdwYea|4gSk&rUKoyd9za!URf90-
+zJ~7PhI3g3#yD->+3sL%`F^Mt?q<0%bFZlI1jUebGe@(_5^sh-Yr}!1iFS1nNIdlV(
+z6Nvlv;&q?Z%>{}_g0Kwe_;`+On$a{53o^JOnH%8vMrm1B45K&HpXbDja5RYjrSWkb
+z#xQDmI<LKN(g4iiPGkX87LI{El6i`QSt|`P&+Db(`<A7#Cb>T0EL$rJQ^SztQPv2~
+zfv2I1nqd({znywXEAH1c<o#CfLOS7uSH-)6vTh?b3^*`-sCqa>Uc(S3PJ%E7vDN=d
+z$roru2;)S@WFD1$0n`Jn>bve_iqbGAz^5+6gi5(6q>!%?_5fW_GDP(PeJ!#8I<A*E
+zi4u=QE6e=9Ao_4UZ5B43$9|)zvw#2l)$2E|dZM2=UBv<~0Y~}Ye}9rCCswNx_cz<W
+zAxL>73jarU(d>Imd~^9Td`jsg%yODu{(KfCF}=hAezfBERroqXe)-RLs)F5q1H$fF
+zRfjGYF05qW%5ieutV-hj2PViRB(V-bAWy{5T43cI#c-cja28eqA}p9N^vkd*@vp)d
+zGd%y<{kLto7EYGaFm}JtG^UZ;=$e?)fCk8ht>U5dB;)hb`P(1gUtq;Ae!2K3q?skG
+zUT%h@H?m>60Qs4q&;ce4Sx2Tbl3(!>(s^9HR3pIpii?j=onzs{MCzibfIyoBx?z}}
+zPN+eKggTaDD}fgfO)-bTSY17I?<_w_XY<Tq6?eVl=KLB`BxyK-USV?@pHF#%46T!~
+zQH;94Zj+b`Gj$1(RZW@4A`ChhzK2;@An$%r)g^RTZ@Zy5foVIQ?%RNo0&h$mgN}y|
+zHN4?iQHSfb-OOn2u5P!gA6C0P$52#7vuxt{#L*RvYJ^z2s@u9oEp5Ga>(lV&{N06X
+zo+VL|o?j^LiXPAotOpE3^PDl!9c^q<+tRhM2E=YtVyKEu$UQyqljs8LUtutzxj_KN
+zt|oxtTFuuUsrjZe9IKY?*a`v2uR+tDp-C-g3<AsW^)(4VwEhQWHP7n@)pXC-4AXb$
+zaBO)%|LQmxszCh)@j(9BW9wl}S64P&bJl9Q{YXt$4G?vfV)#U{Y&wPq%>?bxQ$2%P
+z-n~TMZ2H;ird!%G9(C<NNBv%;_kWict+t%6FSIJuwIH>vM;b;)1ERH2cqzVV5lgYC
+zX8QnIa1gy<O|YV>psL1@XB<TI{KHTFbd~s0o-q$=-x3dx0~}`4P>it^1Oc$KWdxR|
+zcralPO?$j1Y9T>z9)_#<cfAoeo`iq@`2hZHk?wN-eJtYjlpzVmV^B2|V%X}?vo+r|
+z0^c-s#iN0_Cf<f-ySJ<1mht42yN(<(cx=~C=BV|p9LqI_@@c5@%|m7t>(FME-6{hn
+zYsfCN0ppR{Z`lU%1DIAE5U{%9`!JPKH86+x=qvO=bBaABU+BGt09`q#sl_n>3sP!m
+zmSe*ts_FXBw*p0>dSKebSkn+NEKDG)W*5_Vaz%I@(WHs`GrP_zcGk5u*;#+A!6de3
+z>(o>YIv&HnmO0dnv8K?W9XP5^)&z-GL?^_*MFWTRmOrlIXzidlI<QU68A6K{d+3-%
+zQz;3C!+?60srqAQyslx(CjgK?{)9%J4~!6kZ%5l5o1SLCcn@t=1I^Dcr~<&lHq5}I
+z4h{S@89^C`X_mV&<h%<L-;TK8bD5AeA&i-!xgMI*|IWjdvgOp4{dx4MX)bRpr+mKS
+zYmaUcN4H|hRhYlOFq<`RG@8Pba<P<_PZ7z-NjinP;`$|8rE%HKo#x?`O?-|uv<ywv
+zPAuC|hs-Kii{a8);$M{oiciAEeVR{a_<Nfs>HiWvKgHEsHb~H{s;B~G3{|bRrvC-H
+z7ZE65OkcLv&sX0|UyOwn>9Rt&Zdt6|wn|`$R~JyaZ!B5S7pot1irq=80mg-BZ0~6F
+zI=Ly=9hW7;bqSJAvW0YNBhk$b;Lq5nvmF0sc}jrMS)wARUL!T+75`_{UzW!eh#FkL
+z@JU>bV<Td{SxC&hepvNpIiEO18U4=<w}E&*b>|syO2IKKJ^s4xyNfey0g3aAJmt&;
+zBjLI@COP!RG;^;Bux^&OzqEp(2UN{=%lCOb;BL@a6t8Y~VeM}VAFBL|ka;_ZcMdj`
+z+1q*5-k$&M)!8rZtH#@F@y2E?{>-E|f8;QYKZ7pJA1Wco-<gUf9veCe596kjqJISJ
+z;V)6G)M+RJYxWiqP(v3yq+CD}D_A)7h(}yr5s$#zg@na%C<sP059y$vQV0#$WKecf
+zy=aluZ7YkSTbg+^IxD4wKQXq=UC~H^cN+~8vYq<};N$OAPPIY<nv*cXLf?t5U-&p0
+zy%TOP^?F6bL$3k8%y`qzwi=!~>5N9T?i0eR<g18Gy@0sT>k*S=ZFimeckauu=(R&K
+z6d}x0MhG6}4}_t!XrAG(3-bnB&(suksOWF|{5!~r$V1Nw=;Ew$!og3KuT0;E_nT=X
+z(xfy?qH7vpb>e`e0dvhrJQ|GLs=&WA3tC9DiND9HV(xf3*=?34NnUSAo+Ocf1;VxP
+z>VXm?#L6S)rZFg*2SNfzFTgc$ka87R(3BIk7OncAoY>5@sPt0eb16<LeRXJPilS>4
+z{44&e$Atclis^NprKccMPjA@5_RA=Y=Ql5*YA+|>fB#Z7>d7*SHODEbN(QkSQ3`i7
+z3l&R?8iDWGCRKgMaQvaJ5k>Q00x&_xasaLaDm8pMq&77HrU#~?dyZ*%Lnmlt%I5aI
+zs#=zAH5!rw!GW9rSv+Hm-fl!aZq;*8=jF~?zs6??fQ@i+mG@qpeb>_z&FKA@Qrf#n
+z#`#we2fZIbC<e^!Z_s-a`zOD~mserdgP$?R%S60C^)h(NuP_7wL=PYmOm?$dm^k1s
+zOk>R3@1)neyrPgTq<{DR*BFwfFu~mZsTU`Ck6zQ5CH(pP<JsR|y}Ja=_V&%?FFgqQ
+z@y+GC^NWk#kMBSBUiCh_`gr-~>>qDmee8Ys$Hx!vFV0VzPH=+s>CG$(ee{9qV_!C?
+z#?fJ%Ohd0zO(!eXDd=mGe#rnF(bGb1oSs0fuTMqvmyA+RPiEmwcnaa!slWh?fa-Y)
+zE@d3RF=*ds^i`+4rNuRKD=ATN4B`ZePk>kTAv#9dzN(nkFc@o|rxQmp6&q9~gAh=l
+zC>f4@%O2A}^=#d?6~A9#{k}FdhX!(lAUg^}NaC1zNCMi<bLKoFJ{CS5U&DZPlT}OD
+zrdK2e(xBQ#L>E+A#Ff`eNW7wK(fpnW>9L*%iiY5S|NOQGLy3BNZ;D`#AiC@UQS`F;
+z3_Zo*&AaXW6mlYe@r6H}00VsoB+legnK4SG6TA1~D$i%x==5|F=2vqM<DT-y0Lf11
+zDN7X4>z89ngDg+{FFl1grlk@iP^mKXb!%)on&$bcW0{I+8e|+;zUCR)cfeJw6Gpx6
+zUP7)zKhhpjN;K-tk}SOWHGYHmECNaTLzs>V!CXpVw`^;n`!zq$<1&Jnl?o3`rU^h5
+z(05N@bMdJZ%_J2Lvut`nWh@GrN0lgwi}rxR)Z#Pou`=E`r05MBhv)$W1emUj4a@_?
+z;^!+P2>`k}4tFu^juHSxF#lAKWE@in#DD-@JTezh9<Na7AhFL7KSBrg%_YG#y4i9B
+z!O#W9aZwX5yETds@I#*idl!z;cMON6gsE9fEdjlP=1gf`EE!ccHtmZFV7@8M=P3Yn
+zI!)4B?s67FUk8n^T!Tlx7ljIjB&jbPuNEfunk#NG=Ln1|1SnRcR8Ovf50lhwC2ZIT
+zzC!kC_4Tf_D?l35*UBEnv2q)(%NUp@Q=yh+#qdEG&~IGPG1p!>S`jLof4yYv!x)BR
+z8DY#wN~SEk<q<L%iLW3h+y*a|W7XCWn>wY?dRuBYSE=t)yPNwUR{PV>=Be1qfwr77
+z(Q@w}Uj4g)K<N#=yFmX%lzE(Z8BMQg;r!lEkpr5Alb9e`Kt^oXerxMGpFoj8EvC?O
+zN+sv>G7aJrR}~87p`lhYcUR;D52Z`Jz3dC8$$F(fHInldbM2rc$aal|Z0YKeWmRrl
+zII<jtG2c4S)=*Fe0l~Oj18Y>ErmoKB9$+3pQT<NUXd%vu<ja$_bR%C_3vf3Ckd+%2
+z8dmY4DLy}eLLz1dTJmKTvWeCrG`_NY!2v1Z2?ZZv`Amx^V^<hM&jfw7Sqe?w0AeYt
+ztw_$KHbSy~X-gG$i#sG3bgIQ9<(yjvY~gp$sg`$|DDxvXo$_cZ8jHn;zXA2c)hDg?
+z={1IwUko&{wmN`QRtFXQcMkJ1&Kz!|&7)C~vKe6`owJ$cU1{zVmFR}UIbeb8bR6Em
+zR7SJY35}_cf2TY@@#o~K-^y^KI&N8os!>tGVbRukj#Ttz1SO585o%inuL8OQ2@5zE
+zXI8eFa4_s9%yzrxx0+k~#tc`?UL71)8Y0WcN{zQl!({n&SmUp<#Sdq&GU*OEOynt9
+zY+V-9SF;#S{y5q-SOIiXY$z0C-5-dx8JExQs|d8y4sq`^!6sVByuvr@m4LcXe;uws
+z7>nwNOLBns-aIe$m&Feo@5<vCmZCaXVESEm6zI^D^*`zjO)Y9)LNXe=9jm#u;Ei}i
+zWF!jcTu5Cap!-u8^oW6oMbE)XdKZM$lHjXlH``lzgKK3>Pnl7_SX8KoZPZ|F>Qxv7
+z6i7P_QN2sP#>F<%&QEI;6DL5pGqe<nJz>qU!&MwEtxGcBF+IYRRhn*v9BNKzi(j{y
+z+*pQjme)%VEKv`tjHkSFYe75cRLm@=Y3%y-G8+T9^uv~o=h}Te_nN-HdA4!F3A~<h
+z0{oGN0j>365ww#&1QnhF->3PUL=6Na7O<+2Ym$Z}=nmVm;T`2)ClOR2qP2~MT-<a!
+zDhsu|w5dE)EZ|xMiUuK`aM5=K)?x;nLIoAhG3D?S#>IMT8V1KL`l(nGua7`wrQ9%M
+zA*p#Nf8D4L`QKV6);4Rx9EgT}g&*MnA48Uu?OtVOy@!{Frcgjn%wvqkej=tuj;Pp@
+zdl06yFnz{JO!*2A<@@!8&+wf%0|RC^HqC__0}rktNorU^4c?Ja12d10-9qUS=51jy
+z_ilyJe2ak+SuOUd_|WLuTG-R~aJ@2HceGSN*Hb}FrR^zMYL#LY3kHzh6xcv&pHln$
+z*0j$~XKbm8N>x;<qEZ#zvnsk|Bgl^RQttA5Y?>+HXqwX4-%1~;GO4<Awn`^qVx`B1
+z@(=yps0FR%eyKCwqcdV2Y;kz$AO*>sOOu^wHg-d^8Al1p*HvunXQ(=sox4lzaoawY
+z%HvZgkE&E2rSkZ^mo68NYLlv?R2`-2C{@ROuVQu`61ii=5x1Gj1<idfXcm5~I|0dR
+z10)x2V(a2$byvDb%cEB6tJ|z`9tVLOitbwU_AXV|9d!B*wbzBdm&)v#%B&`pS*grE
+zYh||UWG<=AN^MqZvr?Pgvo_m(DBzCO+34QwP*S5^M`4LpDJ<p2u|0SVJ`_9~JJ(o5
+z>kdd|Df@eW&YBx_`#yA*viGIZvZm6aOQl6BEzeqM>9})3>MT-ckvfaiS@x{6bl!He
+zW0j?TzU#5+Edu#&qq!7W)SNf*M8yU5MQ!<S;^8HK+>d|YQZQXLcb{H@aw%@5>nJ-3
+zZiRMR9ZU7N#BoIaqvfGs`}82)sH3G5=~Jk%hE!pt3j4fO*ydFzQhk-`t5jd5`nqrR
+zwS588j#by%%_r+<u1^F%)i(UZ^Kt+9G}!YV4R9YTDveWtB`94Rl$sKhN>KW&L22#I
+zO$kUPAeDer0@6JL(#9>nI|if06?oG3Yg-F>7)A0-zTIdhLfo%u7k{1H{25~WwZ9)t
+zpv+!s0c&dkmec~I7VxaK0H?e?RvM<I9w7AqsR!&|4`|4ooofQsb=Xg8m3}z(Yn%c%
+z=xO@|f{SHIRJb-O97<FuQQ<Q`GMVPCM1&F%N<=6T;iDXrEac7Zk4DCf57|Fq0Sc0N
+zp8TONol&0z+gb8D42kWYIkuaCNW7KUPGUQW?IgB)1Z-Exo1J4jmhtx3ZXG}-@z@jL
+zvBN!KUgD*l;w7H%!>|%cPCtnv>gNpPEM{LP9Z|yiN58*LZr%iML+$*WT%3RW=|Yuf
+zzi)_{O8V`EagX$}Ipzs(Jatb9!Oxq6DEzuZ3{@{oLa3^DH%CxakFEw#i(y-~;oCj~
+zzC#3U52HdLY0|v%3d9pIOOpOY-XgZETg2|aL<|>V`DIGD0=x6u#G2V3(vfzH4d2%~
+zccc9hbgu`xRi_QQ`J^I2w*=jf3%cJ+%q=mu#M}~dKN;qJFCq8tAvedF07bXL+*K~?
+zf$kRSlz3a>?IXk6Fz@wvOvD8FRhadH`E=I57rw5>d=iX5FEH*FMC{@{+pgQq;4i+D
+z$Xp`xRmglXY)e#fOrTtP5){aMZE>_cOlS0+&as>tsC>PPy+rq6wCf}cq?dsNU=n~y
+z0Jf&Y>s&>Ws7#_ViOM7@I}lX1L`FR|RFfVI&(MQGLTm}KCB&8xdxsFay=ElQwM5qv
+zT}yO*An1BgJV{_J{S+jsmZ(~yYKf{J9aaCnOvFgcEHSh6;FTV{`^3!4gwOVfIG`PX
+z_;=|QAi<T~1|{*+UbaD*>|kEL=U0(ipd^5j07?R=$2+pADShPjr{}U>&&GA<21S<Z
+zA?<f6o4Jo|PDN`aj9w2$Ylei;5=K8UjD9asv_#PoMN1U@6e#+=1kulBZJr}biJ&Ed
+zevSxQuJTKGy@l^A<7;^=fW+C-MOM1VKADSbA%*tk3Cq!oT=|!PO9CzlxDEht)t7c8
+z_>$mDf-ecao)&yHCDPLaG3h<<&3g|>xGdqagv$~xZx5Hn5{^X55-CfhERpilBIQyT
+zNsuhP10+J02w5UziI5*}pT3YR5(rBmEd64oU+kl7&o2<^es<-{)p-e~B$$$5>Hy4*
+z{|bW%mHv>2i?6DAYc~L^Ha8x-sj<p^b97b9RvH_(Gd7l@XkTVVUVy}1&lz{=dK-6@
+zcuL|fiMyW6h$Uo?L|GDL9ituVQK8l|w`7$z!F3E-CFa?WB}+o8BY;%KBSET-!3Gnt
+zkU4a@m{r#+Ap(ApXYV{7D(g?8#3NYKhas~?HW3+h;Ih&|WUV83eiFxESX_`9(EsH8
+zTEeu=VA{rX`DCc9oJ%Drlb~$hplrFk*~_^*nD_R`>=Dm%;ftbmj0bRKlX3xqMBxP5
+zY~Uo|Ct~)=AdCrqoOobr6YwZbV&qQ%130Tgt+Mcckcn}3CjsZv08Uc^P6;@V0&tov
+ze~CCH;*^L}BF?=W^tepo>;-f3PZD%W(D}`QPD_GL2|AxA=xoja_LO{~u9w_M*m*p#
+zQ!YP0U))*Q9uMz)@eY}@J@6C_uV819`_m#%!Q*QJPrLyVV*GVa=U126O9;3&1RNeL
+z1e6f%nO_1U<fObzQEqpY+g;^$*C&E$@;1e1cOD`i*qtBuQuwnU&TTMNL-zrv%l1kz
+zy(XAe<pyYpw7;1R&<$ZJcSB3~EstH4$1XncPUx0QI)H7_5|cjzOfL6YNz^P+vqa6?
+zpyq()B#cI*cS%6y;Xx8EOSmlI@{_^kmN42EPR8uzPWR`Gz6^P2qeNfd8v5cYB|b{K
+zr37LUh)E!J7(lEcm!2GxNz3I<ESGFJcWt+<lZ~`qO8hJxXeC5`xC1ShA_fW(?#8A{
+zFIowQr5COAqJ2Cs+AbL+U1=rw-4*zKM0eVvvHNhQZM9j#YiXXA*!!89r<oj)mT3va
+zrDa-LrVqn1U5F%Ul>YW_Gv{L|Ez%M)ON+Eb#fNN>elHEu5(P_xv@}RRok9A&v`0(a
+zD~-|87%h#_5_Uh+i&mTLEaA3<+Y)X|xV=xf-7R|db>phsg(i_z9a%y1Vt_-pu1{tm
+zwjTewIY}opuO>Av=}<b(r!asdP06jx5(siGKh1HbtbKwO&TjK7nCn;=&q#!Tq$@(Q
+zTR$qEkz7E*D=*T>ShWO`T#-0{Cfo;sM6UPWwqZAJ+nC1>yKlq3V^EM+4TA&&97x^n
+zs?IC{(9+&4P*DYXMA{bSDbuXPKED;2U@At;{Za_=())Lxmv!E{RjCr~pe|Ksu`a5*
+zrXMBoq*ru*kKg!Gt8d5mT3)3D4Z1tNGxv^O=`MxMSisZVEV8I0@sN!~o5%wSVdOZ4
+zuK?1K8+EN6wn+iHcDMICPaZ{qI^ruqRD)*-z<G{<;Jl_X6{PuKmFbbL(P$z47DDVY
+zhc33Z6eG<Ks{ob+G3$UBOY4`mN-h!)<8G~8LD?F!ci$P%ZSvZSIJb;lh;z%3;{2Nz
+z=NcDVT)+EPgn10C2=x0ukbYOF*YuSw|Lb>NxVg>*(dxfyeXABMCx@*k2fg3gTJa&N
+zO%l6W+2NV4C#{)zg3lnXU>Po~coX{7*EYXckaCie*%j7vMsA~oFh<ShDb$|2<u_bU
+zz}kN@2iE7oC&L<iLfZTc&+ub9151Iw&aetrRb!y4=71+q_2EF(ZTNKts-Y}|s0$%l
+z5dwL%;*=rELWs2xGF-@c_?fMgKqrt1<qgMaEg}<KwS@r)3NtSg$<PN7;9?}4l7B;a
+z7fje=KR_n^q$<ilRiL?wHE`5{W#P|I!JqoGJ;WbJul=Zlp*C=A{IMPUfmcjo<0nWo
+zfcmOX?EyB&8mRU_QwEwk(6oVO3^Z$?*#lh}fKH?v1Kk|x)&QCctu)kup$`lw(HPh!
+zE84+4u}~9><8{``daEitV-Zk>3WcapgsMTo8kDR-_h}do)q&zv9qXhGOl>fPio?GK
+zmVjCD#ya?2XZc(3s6bK`#;Pw2DxV+`woGA-(>nfjScKxY7JxC>kIj1Jz<!`+2K(Wo
+zWw8hLJY;YDqfyRmK$sBvn7=?2-~KQ5p?S}*-3~*!o5BqG3E7G<R(<Tu+K*lE8D}+>
+zv6{^|%wX(Qav1+{4(`VUg0lv;g4~ZxuQH}DemLt}#V=bZtn?Bl@?SDr?WxMv3vopV
+z)JygOy*$J$#=so&R4+wiUrhBriK1fe;1H(v!6W{c&X0{btNAI6{b(N0&Sd4{P1nbq
+zPG=Fo=kAX<VXyu$`r-WSt^4;^7w+XRAI?Vt*H+n*bh2(*wz#owWWIQ@ZtSu;4=Mv-
+z^*vEPp8t6M@%-J{`Gt$`BXsdunga7=ng96a{Ou3C2tdXpdsvc(b#Ye?G@ei0c?>b5
+zTSn6lNjwf|6g(`+y1mcRzIpfe^N(*XFGe28Xe+K*x^sgN;A!q()oJstnms?k#6Cdi
+z1A+}iA>uE5(255g9zd<OOcul<!IZ;NnG6gSu_2Pd&>4Fe77uor-YK7O`er$3RghXe
+zmbs}qf-3=nZ(TP20xAJ_k4{e)u5CKg&aVYv?fk5=TQ`?|{y|xp`iFZ`Yxk#S%a>`I
+zd~IRCGEgX-EG!9lV~e3u2J8P1k)cQN3D6vl*~0&=*yiWjI~&TS{}0)qh{<njOo=m$
+zhLen?3bcv<m%%`ob`TOOhzi$+o*W-;1VI62*3i`8VgH-Zhx))A4lHdqKPw8;5%opH
+zqY+e;!B>SLSq=%IagKO~219$HxzJK*B*JI`8wa4l7%<Y>01yxW91~gqENu@gePBT&
+zKzjgvLLUsx!4M!0z-4t{>lnudFaY=&fH@#(fCQkXApAyXjwl`38{s<=281DLV2!X!
+znks&w0zewYvtAE^+!%;xE0;QIx+zHD(k-XKWU4X_(=2z9X&9FZRUIS3TlKMD3P=JW
+z5gKQ&!pT*0p?R=i&R8r^1xAfszWR0k;U|BJ){rWwGtGigrDaW7OwnPdUog-wq|#p}
+zH*bQsp>}>=`8wAflkZ7U9M`cJjRe7Y7^3+$2s$H7!<+MW7p{4hL`ixsF3<~ay5gG5
+zD#0qKxGN(RH}NgTz@`0LHs0*1GfoCLkwP9=EtcbXz>IyQdyvcwa^kl$v!@jjzjc>$
+zb@lQ+^G|ut$UQU7@ApPr)j8cR@ApMpI`&pXC&a(S(Y4<4M`l9Br>^+J5KZvVHz8Y=
+z$d`4E!-&7^#qzBY_orsF4U$sAqT>S+cN4ZZe3w?_V={9X%ZMAs3gG~;w>DUovSaI<
+zN=zskQoGr@{k68@-uhbfOc}s8FXSOBwwddng9PLs9rU!nE=|!ashOgRDEx78VAF6)
+z(pzELgz^;TR)rR_!tp^V?4CtkQ;Jsfph|<{TB}~MV8+s--1d7dTBCl8O{^k{o5*XA
+z;^QSeURJNJ`|jc_;SIfDGZQ-rq9br=0yih!iNuF8p*Ihs9Oj8){|2U63@f7-dpe5j
+zo9`l8i%b>*i!U8Pt;kH)*J2j$t!QrxQLzxviddMy+wWb`mc(9~sFbJ+0aqlebf(JT
+za7hkJbE<u4C2ToGE(u<dXl2r68Pt57I)Yk}>t0A*VIn#T8WB=^6dy5uG8TSC>|q{*
+zh)bet8i=%~sxkV#J-WXa4~4$hNZFZ<rjC}moEF}p9f|ZR(SjWKofG(CDqR~bJyL;H
+zoL#q2G@&ECb6<M)FF%aoVaXRReOTIbLtUOrvnyCW%lg7F?rTeJDQiiC40H6*BPu#F
+zu|^NRIc_l*QyFb^j&ny&!?pXj`MRuumbP|=ymGB<zbiduyF?)W!Ze>wQ_-N`F!8bZ
+z80t3{vp+XgKw!c$5k^Mgcg+wLO3#b;|M+-z&MbbfKAv9`nZ9{<arx@q<(pTR=aBpP
+z&mZ2x6Hc&;Cb2&A=^z<X<ItW~i}laTSFhim_nFIMYtgc3!?M*%^$u0&+hm@%mMftr
+zgAkKIkFWxTjiy-j=W)btjnX*Pu?$<9spBLLeNuV_&(dTJiL1=}=nNEu1or`9&Eq+f
+zzoLjSnTFBrVtCn-{-<9HFN0tEgI@X46ES+qiG8B{`fGd!;s5^mZ4WB&A1JCfC8%G8
+z=!6MV0^8lfoLzd}ZSSWr{|ex`_u>nGIDvA%JAq96h{TgJYfU*(Pwd`{t301&KxC6J
+zznXg(`4sz+yc{R#gr2fQ0lj`XrZmX%#Q)M$h+|qRF#?q;LtnSXrlV<|uR4~gn5IF-
+zf#qwSp?wEsUNR@{QSZjKT+4XLbB@Aze)AGK1tVO69uV}Vz?;#iH%qec214H;rivmO
+z{1B!i-Zhi&zwf>HfqEf{d#Z7wohUC==R5I;U6jmjK_|b;doRwugVt$A@5hwV-bFIz
+z{qZBH-2nr@gWj9iKVgN3Sr2~37%>wO|J2LiEx*DLv_$lvBYMCwXhiOnB$l1@dY4xe
+z@`d#8-a}?z(IY+1Z~xSble|Z-Y0OgoeE#w5@4zsxUcY(!=JJ;w1pWBt^4<BxMeoP=
+zAA7HQA6|XDd~@~>V6xtae|-G#{^I=P*ZybbGXs<r$K3rY3iF(CD}eGi$Bi~f)$}GW
+zxTYf8jQ)4d4u)j(_2(=^Cy|%@<6n8!#X?FmsxrC?(rnb30?A-bCKTBPx-ktH!z3Pv
+zJdkX&XrAHkUo=G>D*9WdRQqY-CNr%3r_W5fWSN^^rOAA9#h2O3FJdRh*D%1H9DNIS
+z4+!^vK-DwcveFk6RMHMwWGjA*Co}~;B}OjHu83w@Bi%H8C2**xQOhxv@lZ7s&9_uN
+z(DlI9bYke9Nz|dHDvoEWLrb-&7Z7S2<FW1-b|ENh+%EjRR&;E``UH|8EgK0ED9$2A
+zf9^bHPH*_(t}3OY4a(58sphMOHMaF3@q;1M(Nb*PHayGp9W^jLhX5NYYG7#2aO^3L
+zqri6q8a;IEKKCXAa)D94Eo{^vjU(u9hRxV^OP7mNAgL>HrfA`J*7?<)hS?OS8(OXb
+zGI9!vcC(L_n^}J`2FzBtp4ePN<ib7?n-{8T(`yvgj7rB)t;(H@Z7R&J!kJiE2s6HD
+z`00}%pK?Shf=ZJlAD#4ZeF9gAgn1sl62$h(hZ^jc{{NXH>sEfBn-23Bf{Qv`qi@o{
+z_lW7J3Z<$QsG4J%W5*ghW01g(MeVUcho)hxo-!oVw}9e3szP)#u)VQoqIsq0Avc{z
+z#R`n**pQY!Z{ams2}<&=2bTL4M0l+mnL+o2c_+c#$%(4;HY}E9W1InnzgiStQx~EF
+z-=YsGfFiLih)vT?-r@5z?)qBKzp|N{NyclfzuL>{HMbmbxLhc|e}l;Y(a_uTzr8y9
+z#eG#hzQ)Hw^?g_2^+I|0$T;e<ZYLzA#Z}n5$UIMQ-#FrdD~7XRhRret4+>>G&MKvk
+zJ<LlRbE&)`y2S?u8T*`;#WH=IyXAs?pRX6PjA4KlEb3eiS4P+c6Lo15uj!sb+bgYo
+zVNR!*Nz^aaHfrWY+%nR%v2v?&V;>Ce!UAIDM<O?E@xsu)XmX#iIVHbpnI2~;nM_H)
+zB;dLTC``wNdAPB6r__GAk0o2RnEQFnjMg92_5k4%^Q;`ycSX%JZaFH9l9eeF%e&==
+zGjMq?d>~4OX`x_&a96`%pnt#_>>!gC6b5QT6COcv0$|8`scJ73`w|pyRT-(~iLEJ?
+zrG2j`Bj#&bleS?zPD=SdpU&K7A%q<{BK$X?l&spDhoAB!iGZ-tvvdhM<`CEQ<~YCr
+zV-Q)?ATi?7TD0l|!@_kKJ<Y=@$S34&b!cdcqHC5`cc3j}LNy~sDx?1CJWEf#Fg|VL
+ziI)H{U#dnuSw_YF{#r7K)ri6*HDVS|w?HHtAhB(es=i}5{!rJ5qIq;oOoi%>ty6#O
+z7(N|Ro0@ju1g4^Uj%j#9Cun5KeEs{XYFWC~Xvn>ws8h>W4V^bY&btK8yTr|1IJLG{
+zo|&l|RO0~9g8|U%RMY7JUZ<drMS&Bj_4TQU{*qDZ>B%g-2~QzBI~C3>jDYHSa+`t6
+zH~=*uERxYzo${6z*UYV?M8z?P6DU3bD6S7xGWKjAAb~Xu#+v8p#8FJeRw*$E34m0|
+zaO_+5m<Fl`u+moiezDo4uMN$iQN!Zh3W@mm5D?!|1KSZ@Iv%6YyIw-#6=iqp%ezpQ
+zpFmr_Pg(BNm7A(^zvil3qOP(xi>>md9#d(PEn)|)FvICXBoMoW`NF(F=wjAFbm7((
+z!OHy|40Mb@=PC&uUWY|4{gHw`=OJnp(`j{(1%}{ahj=ZyS!jA?c<80LB!y(?iS@QD
+zX^@86Uz}5GGui5SHG>d9pS~NWZI}4wm&EtyDN~C0?pI*|FLry?b~rtJBU5R9!XsLu
+zi0M-gJ=?d##Ev;%7dwKB?GT%vb<@3J27%QE?N&AWuC{Cm{4mEZ%pShI4YH}mh9}R+
+z)C+-}7-9C8ZAxnH_ipVq5`cfpecpprkp#5I&EOcZBB<Sw1J`sOgAN`#lB<f?!H5ba
+zsXn5G*0=rE{e6v=&^YCAVW*Vp_pZn5ki>Osar2-BwxjJtU{{6=t-mkfy|8Bdlr(hD
+z$$mSfrN$EPp^?<;oOeK3ZFhzJ64+v2KW|yZd-ae-6llc<jVTMde9lxN?BRz@CZ?(#
+zG?|o33db^QF(1xjnyC0r|NTu(!YTIfG@Z^<#g0wc+5bUza@-zo+;)2^;I0P_k4Am*
+z-NQ$#`y8pm9i^_rwZ(}l+n%Z|$7F|NBCyTj4GOwMGd&LeIj*r;+&Xx8ql3OQFOGFs
+z${m!4IWE0F9Ph{!`%n*WWC}Il#SzQ1+V)n70uBiU?DpD|z3|S0b@yn6Tx0Y1;SClW
+zAee*1-`*dNb~0+5)gT4lAql+Jg5=>14oc$QACFeXwT`AabScL-l1fR(&s90R(c)GP
+z7%uT}<m1&o2<I@ZKRX#6v8U%-8l)xX_Q*jx;6W-6MLN7uD%P=H;HEbr`TjWQmCGbY
+z3o#ZCqdQE^x5B9~fwcpUcM|J3u<!83kNG&iVE+z!?9b5-*WxLM2W+H0a%5OPr12XN
+zie2aUNWoY?m-Ijl9DjJh{~WO@)^XtI;SCnw`|*PRIohG>IL!6%hKftTrd?{#<Dtj9
+zEZlLN@nMU^W4BOs9k48yP!3^??mN*_j?y8Ik~re?V29~gSB=*^=T<V;ArDsTRAD(-
+zhdfvdhc_RzL_AJB_>dE`4|MpB)WGqebIK2N=#JW1;9+OPA2RdF@mue7{sSGuqhImd
+z_;!Q?9Z<Piv;LqixuN1v{UNy@&vAMLExE6-8mi*#@dI$%I#!pTg_|LFFgl-WM_+0k
+zcdFEntz3TeB|8CyA6efx^s+d{e(|snejF!WV(bzh&vajYR{Qc%{0%G2@<_(xjOOCn
+z7LVT<jA_~9CRsBA2}n-d+9@C6Z0kno8kw&?t016IxKG%jy`q3JWRseUY@hb14{>pi
+zs4QNzhKzqZP3G`4nWS`rELOx3=go%j&CA4%JG?7uL0fk;<TVasyp*RZj|FVf%Pb3?
+zX)+`KotJlULqK_gbaB~G*_PIqT{Nk7dpNrpqu#na4X;BIMYk@Vrp@F-RhPw&yQt1Q
+zW&|VZPzaIYK>S5Y<I_$18V2|vq&x6HgScu({Iuh2GK`%E2Q6^CIKWucZM6OMo{bDQ
+zs`r*vxGU=rCB+1~Wu7C|!IsUa4^$QYk6&1WS5J_1l_2XrS?ONBD=sjr$@)gn#xnnU
+zmZxGmY0yABe4PSFnuqKThbEhdTiAG|^EElI`@pcpiPbW`xoK5(v<+s}B}a-L)O5Pr
+zQ$uT$DvUcD-coSl)i7bszBj=Nzd@k&x<yCqsefVWDC%FI!MGyT4%l+Sp3VgWR@sW6
+zEi=AO@Sd(_&PCWZSqn-iuFGjiCxs*L(s$~U_PMxIS=>|@Zp^AozDPPdHaaWrjcU-D
+zs@Wx_Rrf5TA!ws1hR<95k%6MsPXd1FTX`K4NW(DY$|ggdG38gZP)_muo)P2jZfBIf
+zp_Z~3w&l?7RYR$AT~JY$DKDFpjCpOQoRqcLNI6+ik+s#5#*Dq0a?;3R$0|zmboVxf
+zl6s2NQ@#~FMH&DP(g3)ZW9X$dP+9|5PrF@Yx7qC5mD7$V;m&I@q|s1L#?ol`cvG=v
+zTDveB@=HDrW(wZfogUIwc-%Ieo8@-GXK1~VcFJR<@!K|y<22SVhVP2b?FOBXqlDz^
+zlDRF(T$1^g=6HV7=u&fhaTV!KNL_7^dT~k1y40@jirQOu&Pw7xQsU<aoGnm4TDt}H
+z*KRu6gRFlj1K4s+O0G%ma80UE2p?_?D^l*z_*LH7+1A6Qt!o`ymuB>(4eB}BpiFfq
+zj%)k|(Sxx;?e4<RB}OQaqtGac-kv{t6Pt-v=;_5QwNsrzT-Ddo86?>q3)z8~!+E7m
+zcDhy>K^Gi#c1nQl3pym0U;1gwq92OpSAE^GDxG-Vk4TnPb7MKTJ{-@NNp}e7tLxR<
+zs750Cbr8L-J}#nHb_3^?I+pMMUQ*V|>l?NJ{Oc9*Y__wYX?6$OSv32Qv;uay-qt$7
+zU{xf3xQAT5mH;jWl3c!kjimU;M>hAe^AOksy*G<*zxzH*x$<$GJP;9&Mk_RDez*!=
+zi}MV5L268L^`inE4_B5NB6O!JQzPfr9vlRIQgK>GaWdpmNGazQ58dI%<}5#MN4>kd
+N`+wb2qe`=v0ssyHwu%4%
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/fixtures/generations/manifest.json b/tests/fixtures/generations/manifest.json
+index 100a85435..222fca246 100644
+--- a/tests/fixtures/generations/manifest.json
++++ b/tests/fixtures/generations/manifest.json
+@@ -276,6 +276,12 @@
+       "compiler": "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+       "snapshot": "gen14/corpus.json.gz"
+     },
++    "140": {
++      "castxml": "castxml version 0.8.0",
++      "commit": "32d4e497504f",
++      "compiler": "g++ (Debian 14.2.0-19) 14.2.0",
++      "snapshot": "gen140/corpus.json.gz"
++    },
+     "15": {
+       "castxml": "castxml version 0.7.0",
+       "commit": "ada15f0f33f7",
+diff --git a/tests/perf_repeat_baseline.json b/tests/perf_repeat_baseline.json
+index b72a22d2c..a9bf196c8 100644
+--- a/tests/perf_repeat_baseline.json
++++ b/tests/perf_repeat_baseline.json
+@@ -252,7 +252,7 @@
+     "abicheck/model/signature_normalization.py(_strip_cv_tokens_outside_nesting)": 35,
+     "abicheck/model/signature_normalization.py(canonicalize_function_signature_param_type)": 563,
+     "abicheck/model/snapshot.py(AbiSnapshot.canonical_ir)": 488,
+-    "abicheck/model/snapshot.py(AbiSnapshot.declarations)": 4848,
++    "abicheck/model/snapshot.py(AbiSnapshot.declarations)": 4822,
+     "abicheck/model/snapshot.py(AbiSnapshot.function_map)": 566,
+     "abicheck/model/snapshot.py(AbiSnapshot.index)": 196,
+     "abicheck/model/snapshot.py(AbiSnapshot.type_by_name)": 312,
+@@ -327,5 +327,5 @@
+   },
+   "mode": "default",
+   "n": 40,
+-  "total": 236718
++  "total": 236692
+ }
+diff --git a/tests/regressions/families.py b/tests/regressions/families.py
+index 053ceaa2b..920942be3 100644
+--- a/tests/regressions/families.py
++++ b/tests/regressions/families.py
+@@ -58,6 +58,7 @@ FAMILIES: dict[str, Family] = {
+                 "raises assurance."
+             ),
+             harness_tests=(
++                "tests/test_sycl_aspect_layout.py",
+                 "tests/test_family_f1_evidence_ablation.py",
+                 "tests/test_family_f1_wire_ablation.py",
+                 "tests/test_corrupt_input_matrix.py",
+@@ -85,6 +86,7 @@ FAMILIES: dict[str, Family] = {
+                 "stored vs live operand, dry run vs execution)."
+             ),
+             harness_tests=(
++                "tests/test_diff_types_bases_fact_status.py",
+                 "tests/test_family_f2_route_parity.py",
+                 # Typed dump() and the CLI dump attach the same header graph, so
+                 # graph-derived kinds agree across the two routes.
+@@ -141,6 +143,7 @@ FAMILIES: dict[str, Family] = {
+                 "heuristic without a structural fact confirming or vetoing it."
+             ),
+             harness_tests=(
++                "tests/test_const_object_initializer.py",
+                 "tests/test_family_f4_heuristics.py",
+                 "tests/test_state_guards_phase5.py",
+                 "tests/test_clang_type_evidence.py",
+@@ -160,6 +163,7 @@ FAMILIES: dict[str, Family] = {
+                 "produces output identical to the unoptimized serial run."
+             ),
+             harness_tests=(
++                "tests/test_export_existence_reconciliation.py",
+                 "tests/test_family_f5_optimization_reference.py",
+                 "tests/test_family_f5_derived_ast_sharing.py",
+                 "tests/test_dump_cache_single_tier.py",
+diff --git a/tests/regressions/manifest_derived_work.py b/tests/regressions/manifest_derived_work.py
+index d7d55ccd2..b1bf1b229 100644
+--- a/tests/regressions/manifest_derived_work.py
++++ b/tests/regressions/manifest_derived_work.py
+@@ -39,6 +39,7 @@ DERIVED_WORK_BUG_CLASSES: tuple[BugClass, ...] = (
+             # named call site consults the cache.
+             "tests/test_clang_template_index_reuse.py",
+             "tests/test_clang_template_index_reuse_e2e.py",
++            "tests/test_export_existence_reconciliation.py",
+         ),
+         public_surfaces=("cli", "python-api"),
+         axes={
+diff --git a/tests/test_const_object_initializer.py b/tests/test_const_object_initializer.py
+new file mode 100644
+index 000000000..8ce659f55
+--- /dev/null
++++ b/tests/test_const_object_initializer.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from abicheck.checker import compare
++from abicheck.model import AbiSnapshot, Fact, Variable
++from abicheck.model.change_catalog.kinds import ChangeKind
++from abicheck.model.change_catalog.registry import Verdict
++from abicheck.serialization import load_snapshot, save_snapshot
++
++
++@pytest.mark.parametrize(
++    ("type_name", "identity", "before", "after"),
++    [
++        (
++            "const std::map<int, int>",
++            None,
++            "expr:1234567890abcdef",
++            "expr:abcdef1234567890",
++        ),
++        ("map<int, int> const", "std::map<int, int>", "{{1, 2}}", "{{1, 2}, {3, 4}}"),
++    ],
++)
++def test_stored_associative_container_initializer_is_a_variable_change(
++    tmp_path: Path, type_name: str, identity: str | None, before: str, after: str
++) -> None:
++    def stored(label: str, value: str) -> AbiSnapshot:
++        snapshot = AbiSnapshot(
++            library="lib.so",
++            version=label,
++            from_headers=True,
++            constants={"api::lookup": value},
++            variables=[
++                Variable(
++                    "lookup",
++                    "_ZN3api6lookupB5cxx11E",
++                    type_name,
++                    is_const=True,
++                    value=value if identity else None,
++                    type_identities_fact=Fact.present((identity,))
++                    if identity
++                    else None,
++                )
++            ],
++        )
++        path = tmp_path / f"{label}.json"
++        save_snapshot(snapshot, path)
++        return load_snapshot(path)
++
++    result = compare(stored("before", before), stored("after", after))
++    changes = [change for change in result.changes if "lookup" in change.symbol]
++    assert [change.kind for change in changes] == [ChangeKind.VAR_VALUE_CHANGED]
++    assert (changes[0].old_value, changes[0].new_value) == (before, after)
++    assert "initializer" in changes[0].description
++    assert result.verdict is Verdict.COMPATIBLE
++
++
++def test_constexpr_scalar_fingerprint_change_keeps_its_api_classification() -> None:
++    def snapshot(value: str) -> AbiSnapshot:
++        return AbiSnapshot(
++            library="lib.so",
++            version="1",
++            from_headers=True,
++            constants={"api::size": value},
++            variables=[Variable("size", "_ZN3api4sizeE", "const int", is_const=True)],
++        )
++
++    result = compare(
++        snapshot("expr:1234567890abcdef"), snapshot("expr:abcdef1234567890")
++    )
++    assert any(change.kind is ChangeKind.CONSTANT_CHANGED for change in result.changes)
++    assert result.verdict is Verdict.API_BREAK
+diff --git a/tests/test_diff_types_bases_fact_status.py b/tests/test_diff_types_bases_fact_status.py
+index 394e40463..be51f8e52 100644
+--- a/tests/test_diff_types_bases_fact_status.py
++++ b/tests/test_diff_types_bases_fact_status.py
+@@ -257,3 +257,29 @@ class TestBaseClassChangesEvidenceGating:
+         r = compare(_snap([t_old]), _snap([t_new]))
+         assert ChangeKind.BASE_CLASS_VIRTUAL_CHANGED not in _kinds(r)
+         assert ChangeKind.TYPE_BASE_CHANGED not in _kinds(r)
++
++
++@pytest.mark.parametrize("virtual, access", [(False, "public"), (True, "protected")])
++def test_stored_anonymous_base_survives_normalization(
++    tmp_path, virtual: bool, access: str
++) -> None:
++    from abicheck.serialization import load_snapshot, save_snapshot
++
++    location = "Owner::(unnamed struct at /checkout/include/base.h:12:3)"
++    record = RecordType(
++        name="Derived",
++        kind="class",
++        qualified_name=f"{location}::Derived",
++        bases=[location],
++        cxx_direct_bases_fact=Fact.present((DirectBase(location, virtual, access),)),
++    )
++    path = tmp_path / "snapshot.json"
++    save_snapshot(_snap([record]), path)
++    left, right = load_snapshot(path), load_snapshot(path)
++    bases = left.declarations.types[0].cxx_direct_bases_fact.value
++    assert bases
++    base = bases[0]
++    assert base.virtual is virtual
++    assert base.access == access
++    assert "/checkout/" not in base.identity
++    assert compare(left, right).verdict.value == "NO_CHANGE"
+diff --git a/tests/test_export_existence_reconciliation.py b/tests/test_export_existence_reconciliation.py
+index 5267953f5..acc54f3ad 100644
+--- a/tests/test_export_existence_reconciliation.py
++++ b/tests/test_export_existence_reconciliation.py
+@@ -374,3 +374,40 @@ def test_binary_only_export_does_not_claim_header_absence(kind: ChangeKind) -> N
+     assert text is not None
+     assert "public declaration not verified from headers" in text
+     assert "outside the public headers" not in text
++
++
++def test_existence_accounting_builds_one_context_per_side(tmp_path, monkeypatch):
++    from collections import Counter
++
++    from abicheck.policy import public_surface_closure
++    from abicheck.workflows import export_existence_wording as wording
++
++    header = tmp_path / "ccl.hpp"
++    header.write_text(_HEADER)
++    contexts = Counter()
++    template_maps = Counter()
++    accounting_context = wording.accounting_context
++    resolve_admissions = getattr(
++        public_surface_closure, "resolve_admitted_template_exports", None
++    )
++
++    def count_context(side, *args):
++        contexts[side.version] += 1
++        return accounting_context(side, *args)
++
++    def count_admissions(side):
++        template_maps[side.version] += 1
++        assert resolve_admissions is not None
++        return resolve_admissions(side)
++
++    monkeypatch.setattr(wording, "accounting_context", count_context)
++    if resolve_admissions is not None:
++        monkeypatch.setattr(
++            public_surface_closure,
++            "resolve_admitted_template_exports",
++            count_admissions,
++        )
++    result = compare(_side(header, _SHAPES[:2], "1"), _side(header, _SHAPES[2:], "2"))
++    assert sum(c.kind in _EXISTENCE for c in result.changes) >= 4
++    assert contexts == {"1": 1, "2": 1}
++    assert template_maps == {"1": 1, "2": 1}
+diff --git a/tests/test_sycl_aspect_layout.py b/tests/test_sycl_aspect_layout.py
+new file mode 100644
+index 000000000..a3b806619
+--- /dev/null
++++ b/tests/test_sycl_aspect_layout.py
+@@ -0,0 +1,105 @@
++# SPDX-License-Identifier: Apache-2.0
++from __future__ import annotations
++
++import struct
++from pathlib import Path
++
++import pytest
++
++from abicheck.checker import compare
++from abicheck.model import AbiSnapshot
++from abicheck.model.build_mode_facts import BuildMode, BuildModeProvenance
++from abicheck.model.change_catalog.kinds import ChangeKind
++from abicheck.model.elf_facts import ElfMetadata
++from abicheck.serialization import load_snapshot, save_snapshot
++
++_COMPILER = "Intel(R) oneAPI DPC++/C++ Compiler "
++_OLD = _COMPILER + "2025.3.3 (2025.3.3.20260319)"
++_NEW = _COMPILER + "2026.2.1 (2026.2.1.20261114)"
++_KIND = ChangeKind.SYCL_KERNEL_ASPECT_REQUIRED
++_KERNEL = "_ZTS1K"
++
++
++def _stored(
++    path: Path,
++    aspects: list[int],
++    comment: str,
++    *,
++    image_layout: int | None = None,
++) -> AbiSnapshot:
++    row = {
++        "kernels": [_KERNEL],
++        "aspects": aspects,
++        "kernel_arguments": {"target": "spir64", "arguments": {}},
++    }
++    if image_layout is not None:
++        row["aspect_layout"] = [image_layout]
++    save_snapshot(
++        AbiSnapshot(
++            library="lib.so",
++            version=path.stem,
++            elf=ElfMetadata(sycl_kernel_requirements=[row]),
++            build_mode=BuildMode(provenance=BuildModeProvenance(raw_comment=comment)),
++        ),
++        path,
++    )
++    return load_snapshot(path)
++
++
++@pytest.mark.parametrize(
++    ("old", "new", "before", "after"),
++    [
++        ([28], [27], None, None),
++        ([26, 27, 28], [25, 26, 27], None, None),
++        ([27], [27], "usm_atomic_shared_allocations", "atomic64"),
++        ([6, 28], [5, 6, 27], "atomic64, fp64", "atomic64, fp16, fp64"),
++        ([28], [28], "atomic64", "ext_intel_device_info_uuid"),
++    ],
++)
++def test_stored_images_compare_aspect_names(
++    tmp_path: Path,
++    old: list[int],
++    new: list[int],
++    before: str | None,
++    after: str | None,
++) -> None:
++    left = _stored(tmp_path / "old.json", old, _OLD + "\n" + _COMPILER + "2025.3.0")
++    right = _stored(tmp_path / "new.json", new, _NEW)
++    changes = [
++        change for change in compare(left, right).changes if change.kind is _KIND
++    ]
++    assert [(c.old_value, c.new_value) for c in changes] == (
++        [] if before is None else [(before, after)]
++    )
++
++
++@pytest.mark.parametrize("comment", ["", "clang version 21.0.0", _OLD + "\n" + _NEW])
++def test_ambiguous_legacy_producer_does_not_invent_requirement(
++    tmp_path: Path, comment: str
++) -> None:
++    left = _stored(tmp_path / "old.json", [28], comment)
++    right = _stored(tmp_path / "new.json", [27], _NEW)
++    assert all(change.kind is not _KIND for change in compare(left, right).changes)
++
++
++def test_device_image_stamp_applies_even_if_the_host_used_another_compiler(
++    tmp_path: Path,
++) -> None:
++    left = _stored(tmp_path / "old.json", [28], _NEW, image_layout=1)
++    right = _stored(tmp_path / "new.json", [27], _NEW)
++    assert all(change.kind is not _KIND for change in compare(left, right).changes)
++
++
++@pytest.mark.parametrize("order", ["<", ">"])
++def test_image_layout_reads_spirv_producer_metadata(order: str) -> None:
++    from abicheck.extract.sycl_aspect_provenance import image_aspect_layout
++    from abicheck.model.sycl_aspect_layout import AspectLayout
++
++    stamp = _OLD.encode("ascii") + b"\0"
++    stamp += b"\0" * (-len(stamp) % 4)
++    words = struct.unpack(f"<{len(stamp) // 4}I", stamp)
++    module = (0x07230203, 0x00010100, 0, 1, 0, (len(words) + 1) << 16 | 330, *words)
++    assert image_aspect_layout(struct.pack(f"{order}{len(module)}I", *module)) == (
++        True,
++        AspectLayout.ONEAPI_2025_3,
++    )

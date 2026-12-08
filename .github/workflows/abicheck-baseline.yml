@@ -14,14 +14,16 @@
 # limitations under the License.
 #===============================================================================
 
-# Publish the release bundle used by LinuxAbicheckScan.
+# Compare the recorded SDK with the release and main baselines.
 name: Publish Abicheck Baseline
 
 on:
   workflow_dispatch:
     inputs:
       baseline_tag:
-        description: "oneDAL release tag to publish as the abicheck baseline"
+        description: "Recorded reference for the SDK comparison"
+        type: choice
+        options: ["2026.0.0", "main"]
         required: true
         default: "2026.0.0"
 
@@ -57,7 +59,7 @@ jobs:
           ref: 32d4e497504f8bc395d08e70d9d71b89bc1b4c27
           path: checker
           persist-credentials: false
-      - name: Apply the two diagnostic fixes
+      - name: Apply abicheck changes from 98cf97c70
         run: git -C checker apply "$PWD/.github/abicheck/temporary-diagnostic.patch"
       - name: Download recorded inputs
         run: |
@@ -68,7 +70,7 @@ jobs:
             gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D .
             mv abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip release-baseline.zip
           fi
-      - name: Compare the candidate SDK with diagnostic changes
+      - name: Compare the candidate SDK
         uses: ./checker/actions/compare-clients
         with:
           sdk: candidate/daal/latest
@@ -80,5 +82,5 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: diagnostic-${{ inputs.baseline_tag }}-reports
+          name: benchmark-${{ inputs.baseline_tag }}-reports
           path: reports/

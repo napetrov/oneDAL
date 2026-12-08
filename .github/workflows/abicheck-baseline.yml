@@ -24,11 +24,10 @@ on:
         description: "oneDAL release tag to publish as the abicheck baseline"
         required: true
         default: "2026.0.0"
-  release:
-    types: [published]
 
 permissions:
-  contents: write   # gh release upload only
+  contents: read
+  actions: read
 
 env:
   TAG: ${{ inputs.baseline_tag || github.event.release.tag_name }}
@@ -38,7 +37,7 @@ jobs:
     # Forks may dispatch it to publish onto their own releases.
     if: github.repository == 'uxlfoundation/oneDAL' || github.event_name == 'workflow_dispatch'
     env:
-      ASSET: abicheck-baseline-linux-x86_64-icx-avx2-gen4.zip
+      ASSET: abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -46,6 +45,7 @@ jobs:
       - name: Checkout oneDAL at the baseline tag
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          repository: uxlfoundation/oneDAL
           ref: ${{ env.TAG }}
           persist-credentials: false
       - name: Install DPC++
@@ -81,7 +81,7 @@ jobs:
           icpx --version
           python3 -m venv "$RUNNER_TEMP/abi-env"
           source "$RUNNER_TEMP/abi-env/bin/activate"
-          python -m pip install git+https://github.com/abicheck/abicheck.git@6796bd68f15032d49a365af8913c26fb69cf1884
+          python -m pip install git+https://github.com/abicheck/abicheck.git@32d4e497504f8bc395d08e70d9d71b89bc1b4c27
           g++-13 --version
           clang++-18 --version
           for profile in castxml-gcc native-clang; do
@@ -92,9 +92,27 @@ jobs:
             python __abicheck_cfg/.github/abicheck/verify-baseline.py "$cfg" "$profile.bundlefacts.zip"
           done
           zip -0 -X "$ASSET" castxml-gcc.bundlefacts.zip native-clang.bundlefacts.zip
-      - name: Publish the immutable baseline and record its digest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: baseline-schema72
+          path: ${{ env.ASSET }}
+      - name: Download candidate from the measured PR run
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$ASSET"
-          sha256sum "$ASSET" >> "$GITHUB_STEP_SUMMARY"
+          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
+          mv "$ASSET" __abicheck_cfg/release-baseline.zip
+      - name: Compare the candidate SDK
+        uses: abicheck/abicheck/actions/compare-clients@32d4e497504f8bc395d08e70d9d71b89bc1b4c27
+        with:
+          sdk: candidate/daal/latest
+          matrix: __abicheck_cfg/.github/abicheck/release-clients.yml
+          policy: __abicheck_cfg/.github/abicheck/policy.yaml
+          reports: reports
+          jobs: 2
+          new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: release-report-schema72
+          path: reports/

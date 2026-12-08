@@ -23,9 +23,9 @@ on:
       baseline_tag:
         description: "Recorded reference for the SDK comparison"
         type: choice
-        options: ["2026.0.0", "main"]
+        options: ["release", "main"]
         required: true
-        default: "2026.0.0"
+        default: "release"
 
 permissions:
   contents: read

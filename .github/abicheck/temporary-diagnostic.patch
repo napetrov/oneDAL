@@ -1,0 +1,45 @@
+diff --git a/abicheck/qualified_name_segments_walk.py b/abicheck/qualified_name_segments_walk.py
+index e3a0a2201..580845ca6 100644
+--- a/abicheck/qualified_name_segments_walk.py
++++ b/abicheck/qualified_name_segments_walk.py
+@@ -333,10 +333,10 @@ def _walk_rewrite_strings(
+                 value[i] = new_item
+         return value
+     if isinstance(value, tuple):
+-        return tuple(
+-            _walk_rewrite_strings(item, rewrite, field_name=field_name)
+-            for item in value
+-        )
++        rewritten = tuple(_walk_rewrite_strings(item, rewrite, field_name=field_name) for item in value)
++        if hasattr(type(value), "_fields"):
++            return type(value)(*rewritten)
++        return rewritten
+     if isinstance(value, dict):
+         rewritten: dict[object, object] = {}
+         changed = False
+diff --git a/abicheck/workflows/export_existence_wording.py b/abicheck/workflows/export_existence_wording.py
+index 63ed35d22..61f6b4eb4 100644
+--- a/abicheck/workflows/export_existence_wording.py
++++ b/abicheck/workflows/export_existence_wording.py
+@@ -162,6 +162,7 @@ def describe_export_existence(
+     the detector's wording -- the detector would not have fired without one.
+     """
+     exports: dict[int, frozenset[str] | None] = {}
++    contexts = {}
+     for change in changes:
+         if change.kind not in EXISTENCE_KINDS or not change.symbol:
+             continue
+@@ -172,10 +173,9 @@ def describe_export_existence(
+         exported = exports[id(side)]
+         if exported is None:
+             continue
+-        decision = account_export(
+-            change.symbol,
+-            accounting_context(side, exported, admitted_template_map(side)),
+-        )
++        if id(side) not in contexts:
++            contexts[id(side)] = accounting_context(side, exported, admitted_template_map(side))
++        decision = account_export(change.symbol, contexts[id(side)])
+         description = existence_description(
+             change, decision, from_headers=side.from_headers
+         )

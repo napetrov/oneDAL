@@ -29,90 +29,56 @@ permissions:
   contents: read
   actions: read
 
-env:
-  TAG: ${{ inputs.baseline_tag || github.event.release.tag_name }}
-
 jobs:
-  PublishBaseline:
-    # Forks may dispatch it to publish onto their own releases.
-    if: github.repository == 'uxlfoundation/oneDAL' || github.event_name == 'workflow_dispatch'
-    env:
-      ASSET: abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip
+  Compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REFERENCE: ${{ inputs.baseline_tag }}
     steps:
-      # Capture provenance from the release checkout at the workspace root.
-      - name: Checkout oneDAL at the baseline tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
           repository: uxlfoundation/oneDAL
-          ref: ${{ env.TAG }}
+          ref: ${{ inputs.baseline_tag == 'main' && 'bf65e38d6b52288dea735520311729521f4e21b7' || '2026.0.0' }}
+          path: ref-source
           persist-credentials: false
-      - name: Install DPC++
-        run: .ci/env/apt.sh dpcpp
-      - name: Install MKL
-        run: .ci/env/apt.sh mkl
-
-      # setvars.sh can select a newer runtime-only tree. Build with the tag's SDK pins.
-      - name: Build daal + oneapi_c + oneapi_dpc (avx2)
+      - name: Install reference compiler
         run: |
-          set -eo pipefail
-          source /opt/intel/oneapi/setvars.sh
-          for c in compiler:intel-oneapi-compiler-dpcpp-cpp mkl:intel-oneapi-mkl-devel tbb:intel-oneapi-tbb-devel; do
-            v=$(sed -n "s/.*${c#*:}=\([0-9]*\.[0-9]*\)\..*/\1/p" .ci/env/apt.sh | head -1)
-            source "/opt/intel/oneapi/${c%%:*}/${v:?no pin for $c}/env/vars.sh"
-          done
-          dirname "$(command -v icpx)" >> "$GITHUB_PATH"
-          for t in daal oneapi_c oneapi_dpc; do
-            .ci/scripts/build.sh --compiler icx --optimizations avx2 --target $t
-            rm -rf __work
-          done
-
-      - name: Checkout the ABI configuration
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+          ref-source/.ci/env/apt.sh dpcpp
+          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
+          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.repository.default_branch }}
-          path: __abicheck_cfg
-          sparse-checkout: .github/abicheck
+          repository: abicheck/abicheck
+          ref: 32d4e497504f8bc395d08e70d9d71b89bc1b4c27
+          path: checker
           persist-credentials: false
-      - name: Capture the host and SYCL interfaces
-        run: |
-          set -eo pipefail
-          icpx --version
-          python3 -m venv "$RUNNER_TEMP/abi-env"
-          source "$RUNNER_TEMP/abi-env/bin/activate"
-          python -m pip install git+https://github.com/abicheck/abicheck.git@32d4e497504f8bc395d08e70d9d71b89bc1b4c27
-          g++-13 --version
-          clang++-18 --version
-          for profile in native-clang; do
-            cfg="$RUNNER_TEMP/$profile.yml"
-            python __abicheck_cfg/.github/abicheck/client-config.py "$profile" > "$cfg"
-            abicheck dump __release_lnx/daal/latest --config "$cfg" --depth headers \
-              --label "$TAG" --bundle-facts-out "$profile.bundlefacts.zip"
-            python __abicheck_cfg/.github/abicheck/verify-baseline.py "$cfg" "$profile.bundlefacts.zip"
-          done
-          mv native-clang.bundlefacts.zip main.bundlefacts.zip
-      - uses: actions/upload-artifact@v7
-        with:
-          name: main-baseline-schema72
-          path: main.bundlefacts.zip
-      - name: Download candidate from the measured PR run
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Apply the two diagnostic fixes
+        run: git -C checker apply "$PWD/.github/abicheck/temporary-diagnostic.patch"
+      - name: Download recorded inputs
         run: |
           gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
-          mv main.bundlefacts.zip __abicheck_cfg/main.bundlefacts.zip
-      - name: Compare the candidate SDK
-        uses: abicheck/abicheck/actions/compare-clients@32d4e497504f8bc395d08e70d9d71b89bc1b4c27
+          if [[ "$REFERENCE" == main ]]; then
+            gh run download 48120962090 -R napetrov/oneDAL -n main-baseline-schema72 -D .
+          else
+            gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D .
+            mv abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip release-baseline.zip
+          fi
+      - name: Compare the candidate SDK with diagnostic changes
+        uses: ./checker/actions/compare-clients
         with:
           sdk: candidate/daal/latest
-          matrix: __abicheck_cfg/.github/abicheck/main-clients.yml
-          policy: __abicheck_cfg/.github/abicheck/policy.yaml
+          matrix: .github/abicheck/${{ inputs.baseline_tag }}-clients.yml
+          policy: .github/abicheck/policy.yaml
           reports: reports
           jobs: 2
           new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: main-report-schema72
+          name: diagnostic-${{ inputs.baseline_tag }}-reports
           path: reports/

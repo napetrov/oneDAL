@@ -1,4 +1,4 @@
-name: Verify cold SDK comparison reports field by field
+name: Benchmark cold oneDAL SDK with three optimizations on one runner
 on:
   workflow_dispatch:
 permissions:
@@ -6,15 +6,10 @@ permissions:
   actions: read
 jobs:
   sdk:
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [base, combined]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 95
     env:
       GH_TOKEN: ${{ github.token }}
-      VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abicheck/abicheck
-          ref: 90010b4b03ae80f0159e547bacd751ca0b9bdfd2
+          ref: c43010aab9ac64b6e9d5585063dfc8dac0e9a90d
           path: checker
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -46,33 +41,13 @@ jobs:
           gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
           gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
           unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip' -d profiles
-          python .github/abicheck/apply-performance-experiments.py checker
+          python .github/abicheck/apply-cold-experiment.py checker
           python -m pip install -e ./checker
           python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
-      - name: Compare the SDK and save detailed report fingerprints
-        run: |
-          export XDG_CACHE_HOME="$RUNNER_TEMP/cache-$VARIANT"
-          export ABICHECK_TEMPORARY_SNAPSHOT_DIR="$RUNNER_TEMP/persisted-snapshots"
-          mkdir -p "$ABICHECK_TEMPORARY_SNAPSHOT_DIR"
-          export ABIX=""
-          if [ "$VARIANT" = combined ]; then export ABIX=graph,closure,namespace; fi
-          for temperature in cold; do
-            mkdir -p "reports/$temperature"
-            export ABIX_TRACE="$PWD/$temperature.jsonl"
-            set +e
-            /usr/bin/time -f '%e' -o "$temperature.time" \
-              python -I -m abicheck compare-clients candidate/daal/latest .github/abicheck/release-clients.yml \
-                --reports "reports/$temperature" --jobs 2 --policy .github/abicheck/policy.yaml \
-                --new-label 5e6927424baf959f4c5e674c30f3aa4d720b5357
-            code=$?
-            set -e
-            python .github/abicheck/performance-phases.py "$VARIANT-$temperature" "$ABIX_TRACE" \
-              "reports/$temperature" "$(cat "$temperature.time")" "$code"
-          done
-          python .github/abicheck/performance-parity.py "$VARIANT" reports/cold
+      - name: Run the six cold comparisons sequentially on this runner
+        run: python .github/abicheck/run-cold-experiment.py
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: detailed-sdk-reports-${{ matrix.variant }}
-          path: |
-            reports/cold/*.json
-            cold.jsonl
+          name: onedal-cold-experiment
+          path: cold-results/

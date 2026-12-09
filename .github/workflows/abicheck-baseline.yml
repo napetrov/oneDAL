@@ -1,4 +1,4 @@
-name: Probe demand for oneDAL schema 72 cross-source graphs
+name: Probe oneDAL schema 72 graph presence metadata
 on:
   workflow_dispatch:
 permissions:
@@ -35,7 +35,7 @@ jobs:
           cd ..
           python -m pip install -e ./after
           python -m abicheck project pack-baselines baseline/lazy.zip baseline/*.bundlefacts.zip
-      - name: Verify the graph provider is only needed by actual findings
+      - name: Compare full graph access with graph presence metadata
         env:
           PROFILE: ${{ matrix.profile }}
         run: python .github/abicheck/probe-graph-demand.py

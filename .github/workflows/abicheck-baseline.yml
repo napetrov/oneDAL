@@ -1,4 +1,4 @@
-name: Measure SDK acquisition with a persistent snapshot cache
+name: Verify cold SDK comparison reports field by field
 on:
   workflow_dispatch:
 permissions:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [combined]
+        variant: [base, combined]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -49,14 +49,14 @@ jobs:
           python .github/abicheck/apply-performance-experiments.py checker
           python -m pip install -e ./checker
           python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
-      - name: Run complete compare-clients with a cold and a warm cache
+      - name: Compare the SDK and save detailed report fingerprints
         run: |
           export XDG_CACHE_HOME="$RUNNER_TEMP/cache-$VARIANT"
           export ABICHECK_TEMPORARY_SNAPSHOT_DIR="$RUNNER_TEMP/persisted-snapshots"
           mkdir -p "$ABICHECK_TEMPORARY_SNAPSHOT_DIR"
           export ABIX=""
           if [ "$VARIANT" = combined ]; then export ABIX=graph,closure,namespace; fi
-          for temperature in cold persisted-warm; do
+          for temperature in cold; do
             mkdir -p "reports/$temperature"
             export ABIX_TRACE="$PWD/$temperature.jsonl"
             set +e
@@ -69,3 +69,10 @@ jobs:
             python .github/abicheck/performance-phases.py "$VARIANT-$temperature" "$ABIX_TRACE" \
               "reports/$temperature" "$(cat "$temperature.time")" "$code"
           done
+          python .github/abicheck/performance-parity.py "$VARIANT" reports/cold
+      - uses: actions/upload-artifact@v7
+        with:
+          name: detailed-sdk-reports-${{ matrix.variant }}
+          path: |
+            reports/cold/*.json
+            cold.jsonl

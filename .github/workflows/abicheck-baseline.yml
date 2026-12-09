@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abicheck/abicheck
-          ref: fd6970d50
+          ref: fd6970d500f205e34c9098dff039c1b620acca4d
           path: checker
           persist-credentials: false
       - uses: actions/setup-python@v5

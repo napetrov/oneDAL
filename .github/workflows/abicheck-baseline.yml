@@ -1,4 +1,4 @@
-name: Profile oneDAL schema 72 lazy baseline
+name: Probe demand for oneDAL schema 72 cross-source graphs
 on:
   workflow_dispatch:
 permissions:
@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abicheck/abicheck
-          ref: 23d4ff2e4c740ff0171c0033a796a20eb3eaa4b9
+          ref: 90010b4b03ae80f0159e547bacd751ca0b9bdfd2
           path: after
           persist-credentials: false
       - uses: actions/setup-python@v5
@@ -35,7 +35,7 @@ jobs:
           cd ..
           python -m pip install -e ./after
           python -m abicheck project pack-baselines baseline/lazy.zip baseline/*.bundlefacts.zip
-      - name: Profile load and comparison using release snapshots
+      - name: Verify the graph provider is only needed by actual findings
         env:
           PROFILE: ${{ matrix.profile }}
-        run: python .github/abicheck/profile-lazy-baseline.py
+        run: python .github/abicheck/probe-graph-demand.py

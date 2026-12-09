@@ -1,4 +1,4 @@
-name: Benchmark oneDAL compare-clients and isolated optimizations
+name: Measure SDK acquisition with a persistent snapshot cache
 on:
   workflow_dispatch:
 permissions:
@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base]
+        variant: [combined]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -52,9 +52,11 @@ jobs:
       - name: Run complete compare-clients with a cold and a warm cache
         run: |
           export XDG_CACHE_HOME="$RUNNER_TEMP/cache-$VARIANT"
+          export ABICHECK_TEMPORARY_SNAPSHOT_DIR="$RUNNER_TEMP/persisted-snapshots"
+          mkdir -p "$ABICHECK_TEMPORARY_SNAPSHOT_DIR"
           export ABIX=""
           if [ "$VARIANT" = combined ]; then export ABIX=graph,closure,namespace; fi
-          for temperature in cold warm; do
+          for temperature in cold persisted-warm; do
             mkdir -p "reports/$temperature"
             export ABIX_TRACE="$PWD/$temperature.jsonl"
             set +e

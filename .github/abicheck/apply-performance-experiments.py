@@ -165,7 +165,7 @@ for filename, declaration, stage in (
     ("storage/snapshot_load_normalization.py", "def normalize_and_renumber_closure_identities_on_load(", "closure"),
     ("checker.py", "def compare(", "compare"),
     ("frontends/cli/commands/compare_bundle_facts.py", "def _render(", "report_render"),
-    ("workflows/release_member_dump.py", "def dump_release_member(", "sdk_capture"),
+    ("workflows/compare/order_proof.py", "def resolve_against_stored_order(", "sdk_capture"),
     ("diff_namespaces.py", "def _findings_for(", "namespace"),
     ("compare/edge_query.py", "def edge_coverage_report(", "edge_coverage"),
 ):

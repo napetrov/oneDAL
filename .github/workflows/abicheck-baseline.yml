@@ -57,7 +57,7 @@ jobs:
           with tempfile.TemporaryDirectory() as t:
               src=Path(t)/"probe.c"
               out=Path(t)/"probe"
-              src.write_text("#include <stdio.h>\nint main(void){printf("%zu %zu\\n", sizeof(long), _Alignof(void*));}\n")
+              src.write_text('int main(void) { return sizeof(long) == 8 ? 0 : 5; }\n')
               result=run("icpx", *options, "-x", "c", str(src), "-o", str(out))
               value=run(str(out)).stdout.strip() if result.returncode==0 else None
           print("::notice::"+json.dumps(dict(mode=os.environ["MODE"],results=commands,value=value)))

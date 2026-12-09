@@ -1,53 +1,24 @@
-name: Benchmark cold oneDAL SDK with three optimizations on one runner
-on:
-  workflow_dispatch:
+name: Inspect existing cold SDK snapshot coverage
+on: workflow_dispatch
 permissions:
-  contents: read
   actions: read
 jobs:
-  sdk:
+  inspect:
     runs-on: ubuntu-24.04
-    timeout-minutes: 95
+    timeout-minutes: 5
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: uxlfoundation/oneDAL
-          ref: '2026.0.0'
-          path: ref-source
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: abicheck/abicheck
-          ref: c43010aab9ac64b6e9d5585063dfc8dac0e9a90d
-          path: checker
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - name: Install oneDAL reference compiler
-        run: |
-          printf 'Acquire::Retries "2";\nAcquire::https::Timeout "35";\nAcquire::http::Timeout "35";\n' |
-            sudo tee /etc/apt/apt.conf.d/90-abicheck-benchmark >/dev/null
-          timeout 10m ref-source/.ci/env/apt.sh dpcpp
-          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
-          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
-      - name: Prepare SDK from oneDAL PR 3693 and schema 72 baseline
-        run: |
-          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
-          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
-          unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip' -d profiles
-          python .github/abicheck/apply-cold-experiment.py checker
-          python -m pip install -e ./checker
-          python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
-      - name: Run the six cold comparisons sequentially on this runner
-        run: python .github/abicheck/run-cold-experiment.py
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: onedal-cold-experiment
-          path: cold-results/
+      - run: |
+          gh run download 48347654147 -R napetrov/oneDAL -n onedal-cold-experiment -D old
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          for file in Path("old/control-a").glob("*-*.json"):
+              report=json.loads(file.read_text())
+              for library in report["libraries"]:
+                  if "_dpc" not in library["library"]:
+                      continue
+                  print("::notice::" + json.dumps(dict(profile=file.name, library=library["library"],
+                      provenance=library.get("input_provenance"), assurance=library.get("analysis_assurance")), separators=(",", ":")), flush=True)
+          PY

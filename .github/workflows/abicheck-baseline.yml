@@ -1,118 +1,44 @@
-#===============================================================================
-# Copyright contributors to the oneDAL project
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#===============================================================================
-
-# Compare the recorded SDK with the release and main baselines.
-name: Publish Abicheck Baseline
-
+name: Measure shared baseline storage and verify profile contents
 on:
   workflow_dispatch:
-    inputs:
-      baseline_tag:
-        description: "Recorded reference for the SDK comparison"
-        type: choice
-        options: ["release", "main"]
-        required: true
-        default: "release"
-
 permissions:
   contents: read
   actions: read
-
 jobs:
-  Compare:
+  storage:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [native-clang, castxml-gcc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REFERENCE: ${{ inputs.baseline_tag }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: uxlfoundation/oneDAL
-          ref: ${{ inputs.baseline_tag == 'main' && 'bf65e38d6b52288dea735520311729521f4e21b7' || '2026.0.0' }}
-          path: ref-source
-          persist-credentials: false
-      - name: Install reference compiler
-        run: |
-          ref-source/.ci/env/apt.sh dpcpp
-          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
-          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-        with:
           repository: abicheck/abicheck
-          ref: 53182c00d8903098de0c7ff81ed9eac8dd03972b
+          ref: fd6970d50
           path: checker
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Apply and install the storage changes
+      - name: Set up the known schema 72 inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILE: ${{ matrix.profile }}
         run: |
-          git -C checker apply "$PWD/.github/abicheck/temporary-diagnostic.patch"
-          python -m pip install -e ./checker
-      - name: Download recorded inputs
-        run: |
-          mkdir -p reports baseline-profiles
-          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
-          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D .
-          mv abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip release-baseline.zip
-          unzip -j release-baseline.zip '*bundlefacts.zip' -d baseline-profiles
-      - name: Pack shared baseline sections
-        run: |
-          /usr/bin/time -f 'pack_elapsed_seconds=%e pack_peak_rss_kib=%M' \
-            python -m abicheck project pack-baselines shared-release-baseline.zip baseline-profiles/*.bundlefacts.zip
+          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
+          gh run download 48231157451 -R napetrov/oneDAL -n oneDAL-schema72-shared-baseline -D baseline
+          mv baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip baseline/release-baseline.zip
+          cd baseline
+          sha256sum -c shared-release-baseline.zip.sha256
           wc -c release-baseline.zip shared-release-baseline.zip
-          sha256sum shared-release-baseline.zip > shared-release-baseline.zip.sha256
-      - uses: actions/upload-artifact@v7
-        with:
-          name: oneDAL-schema72-shared-baseline
-          path: |
-            shared-release-baseline.zip
-            shared-release-baseline.zip.sha256
-      - name: Compare the candidate SDK with the legacy archive
+          cd ..
+          python -m pip install -e ./checker
+      - name: Measure and verify the selected profile
         env:
-          XDG_CACHE_HOME: ${{ runner.temp }}/legacy-baseline-cache
-        uses: ./checker/actions/compare-clients
-        with:
-          sdk: candidate/daal/latest
-          matrix: .github/abicheck/release-clients.yml
-          policy: .github/abicheck/policy.yaml
-          reports: reports/before
-          jobs: 2
-          new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
-      - name: Select the shared archive
-        run: mv shared-release-baseline.zip release-baseline.zip
-      - name: Compare the candidate SDK with the shared archive
-        env:
-          XDG_CACHE_HOME: ${{ runner.temp }}/shared-baseline-cache
-        uses: ./checker/actions/compare-clients
-        with:
-          sdk: candidate/daal/latest
-          matrix: .github/abicheck/release-clients.yml
-          policy: .github/abicheck/policy.yaml
-          reports: reports/after
-          jobs: 2
-          new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
-      - name: Compare reports
-        run: python .github/abicheck/check-benchmark-reports.py reports
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: shared-baseline-sdk-reports
-          path: reports/
+          PROFILE: ${{ matrix.profile }}
+        run: python .github/abicheck/verify-packed-baseline.py "$PROFILE"

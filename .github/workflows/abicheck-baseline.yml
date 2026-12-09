@@ -1,58 +1,23 @@
-name: Profile oneDAL schema 72 storage
+name: Measure oneDAL schema 72 archive layout
 on:
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
-  profile:
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [native-clang, castxml-gcc]
+  layout:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: abicheck/abicheck
-          ref: da9a6c7bf67e83cb2082412eba66f27eaec854de
-          path: checker
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - name: Set up baseline and dependencies
+      - name: Retrieve the release baseline
         env:
           GH_TOKEN: ${{ github.token }}
-          PROFILE: ${{ matrix.profile }}
+        run: gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
+      - name: Compare current and section-addressed payloads
         run: |
-          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
-          unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip "*/$PROFILE.bundlefacts.zip" -d baseline ||
-            unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip "$PROFILE.bundlefacts.zip" -d baseline
-          python -m pip install -e ./checker
-      - name: Measure the unmodified checker
-        run: PYTHONPATH="$PWD/checker" python .github/abicheck/profile-baseline-read.py baseline/${{ matrix.profile }}.bundlefacts.zip | tee before.jsonl
-      - name: Apply the performance changes
-        run: git -C checker apply "$PWD/.github/abicheck/temporary-diagnostic.patch"
-      - name: Measure the optimized checker
-        run: PYTHONPATH="$PWD/checker" python .github/abicheck/profile-baseline-read.py baseline/${{ matrix.profile }}.bundlefacts.zip | tee after.jsonl
-      - name: Verify graph and member identity
-        run: |
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          left, right = (
-              [json.loads(line) for line in Path(f"{mode}.jsonl").read_text().splitlines()]
-              for mode in ("before", "after")
-          )
-          for rows in (left, right):
-              for row in rows:
-                  row.pop("seconds")
-                  row.pop("peak_rss_kib")
-          assert left == right, (left, right)
-          print("All six libraries and both graph identities match")
-          PY
+          python3 -m venv .venv
+          .venv/bin/pip install zstandard
+          .venv/bin/python .github/abicheck/measure-baseline-layout.py baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip

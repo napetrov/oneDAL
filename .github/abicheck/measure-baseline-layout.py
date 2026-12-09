@@ -2,34 +2,63 @@ import hashlib
 import io
 import json
 import sys
+import time
 import zipfile
 from pathlib import Path
 
 import zstandard
 
 path = Path(sys.argv[1])
-members = {}
+compress = zstandard.ZstdCompressor(level=11)
+decompress = zstandard.ZstdDecompressor()
+chunks = {}
+member_payloads = {}
+baseline_decoded = 0
+baseline_compressed = 0
+section_occurrences = 0
+section_decoded = 0
+manifest_rows = []
+started = time.perf_counter()
 with zipfile.ZipFile(path) as outer:
     for item in outer.infolist():
         if not item.filename.endswith(".bundlefacts.zip"):
             continue
-        data = outer.read(item)
-        with zipfile.ZipFile(io.BytesIO(data)) as inner:
+        inner_data = outer.read(item)
+        with zipfile.ZipFile(io.BytesIO(inner_data)) as inner:
             manifest = json.loads(inner.read("manifest.json"))
-            entries = {}
             for name, digest in manifest["library_blobs"].items():
-                with inner.open(f"blobs/{digest}.json.zst") as compressed:
-                    with zstandard.ZstdDecompressor().stream_reader(compressed) as decoded:
-                        raw = decoded.read()
+                payload = inner.read(f"blobs/{digest}.json.zst")
+                with decompress.stream_reader(io.BytesIO(payload)) as stream:
+                    raw = stream.read()
+                baseline_decoded += len(raw)
+                baseline_compressed += len(payload)
                 doc = json.loads(raw)
-                sections = doc.get("sections", {})
-                entries[name] = {
-                    "schema": doc.get("schema_version"),
-                    "decoded_bytes": len(raw),
-                    "sections": {
-                        key: hashlib.sha256(json.dumps(value, separators=(",", ":"), sort_keys=True).encode()).hexdigest()
-                        for key, value in sections.items()
-                    },
-                }
-            members[item.filename] = {"archive_bytes": len(data), "members": entries}
-print(json.dumps({"archive_bytes": path.stat().st_size, "profiles": members}, indent=2))
+                sections = doc.pop("sections", None)
+                if sections is None:
+                    member_payloads[item.filename, name] = len(payload)
+                    continue
+                for key, value in sections.items():
+                    encoded = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+                    section_occurrences += 1
+                    section_decoded += len(encoded)
+                    ref = hashlib.sha256(encoded).hexdigest()
+                    if ref not in chunks:
+                        chunks[ref] = (len(encoded), len(compress.compress(encoded)))
+                    sections[key] = ref
+                doc["sections"] = sections
+                manifest_rows.append(doc)
+                print(json.dumps({"profile": item.filename, "member": name,
+                                  "bytes": len(raw), "compressed_bytes": len(payload),
+                                  "schema": doc.get("schema_version")}), flush=True)
+manifest_size = len(json.dumps(manifest_rows, separators=(",", ":")).encode())
+print(json.dumps({
+    "archive_bytes": path.stat().st_size,
+    "blob_bytes": baseline_compressed,
+    "decoded_blob_bytes": baseline_decoded,
+    "section_occurrences": section_occurrences,
+    "unique_sections": len(chunks),
+    "decoded_section_bytes_shared": section_decoded - sum(a for a, _ in chunks.values()),
+    "estimated_section_object_payload_bytes": sum(b for _, b in chunks.values()) + manifest_size + sum(member_payloads.values()),
+    "flat_library_blobs": len(member_payloads),
+    "seconds": time.perf_counter() - started,
+}), flush=True)

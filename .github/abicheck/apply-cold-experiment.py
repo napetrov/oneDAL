@@ -156,3 +156,23 @@ source = source[:begin] + '''    from concurrent.futures import ThreadPoolExecut
 
 ''' + source[end:]
 side.write_text(source)
+
+edit("storage/surface_graph_codec.py", '    @_cold_span("graph_decode")',
+     '''    @_cold_span("graph_decode", caller=True)''')
+edit("extract/cache_dep_manifest.py", '    with _LOCK:\n        if _ACTIVE[0]:\n            _JOURNAL.append(manifest)',
+     '''    from abicheck._cold_runtime import event, caller_stack
+    with _LOCK:
+        if _ACTIVE[0]:
+            _JOURNAL.append(manifest)
+            if manifest is None:
+                event("missing_dependency_manifest", caller=caller_stack())''')
+edit(api, '    deps = parses.manifest() if initial_key else None',
+     '''    deps = parses.manifest() if initial_key else None
+    from abicheck._cold_runtime import event
+    event("publish_snapshot", deps=deps is not None, finisher=finisher is not None,
+          unreadable_debug=unreadable_debug, files=len(deps.files) if deps else 0,
+          trees=len(deps.trees) if deps else 0)''')
+edit(api, '    if not cache_dep_manifest.verify(deps):',
+     '''    event("publish_key", stable=bool(initial_key and initial_key == final_key),
+          deps_valid=cache_dep_manifest.verify(deps))
+    if not cache_dep_manifest.verify(deps):''')

@@ -6,6 +6,7 @@ import contextvars
 import fcntl
 from functools import wraps
 import json
+import sys
 import os
 from pathlib import Path
 import time
@@ -27,18 +28,28 @@ def event(stage, **fields):
             os.close(fd)
 
 
-def span(stage):
+def caller_stack():
+    frames = []
+    frame = sys._getframe(2)
+    while frame and len(frames) < 20:
+        frames.append(f"{Path(frame.f_code.co_filename).stem}.{frame.f_code.co_name}")
+        frame = frame.f_back
+    return frames
+
+
+def span(stage, *, caller=False):
     def wrap(fn):
         @wraps(fn)
         def timed(*args, **kwargs):
             if not TRACE:
                 return fn(*args, **kwargs)
+            context = {"caller": caller_stack()} if caller else {}
             start = time.monotonic()
             cpu = time.thread_time()
             try:
                 return fn(*args, **kwargs)
             finally:
-                event(stage, start=start, wall=time.monotonic()-start, cpu=time.thread_time()-cpu)
+                event(stage, start=start, wall=time.monotonic()-start, cpu=time.thread_time()-cpu, **context)
         return timed
     return wrap
 

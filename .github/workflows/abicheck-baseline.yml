@@ -1,4 +1,4 @@
-name: Benchmark cold oneDAL SDK with three optimizations on one runner
+name: Diagnose SYCL snapshot misses and graph stacks
 on:
   workflow_dispatch:
 permissions:
@@ -44,7 +44,7 @@ jobs:
           python .github/abicheck/apply-cold-experiment.py checker
           python -m pip install -e ./checker
           python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
-      - name: Run the six cold comparisons sequentially on this runner
+      - name: Trace a cold comparison across both profiles
         run: python .github/abicheck/run-cold-experiment.py
       - uses: actions/upload-artifact@v7
         if: always()

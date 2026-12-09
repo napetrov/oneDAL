@@ -1,5 +1,5 @@
 """Run every variant sequentially on one host with fresh app and OS caches."""
-from collections import defaultdict
+from collections import Counter, defaultdict
 import hashlib
 import json
 import os
@@ -77,6 +77,17 @@ def timings(trace):
         {k: row[k] for k in ("member", "pid", "start", "wall")}
         for row in by_stage["member_total"]
     ]
+    groups["graph_stacks"] = Counter(
+        " → ".join(row["caller"][:9]) for row in by_stage["graph_decode"]
+    )
+    groups["missing_deps"] = Counter(
+        row["member"] + " " + " → ".join(row["caller"][:8])
+        for row in by_stage["missing_dependency_manifest"]
+    )
+    groups["publish"] = Counter(
+        row["member"] + " " + str((row["deps"], row["finisher"], row["files"], row["trees"]))
+        for row in by_stage["publish_snapshot"]
+    )
     return groups
 
 
@@ -165,5 +176,5 @@ def check(cases):
 
 if __name__ == "__main__":
     print(f"Host {os.uname().nodename} CPUs {len(os.sched_getaffinity(0))}", flush=True)
-    cases = [run(*case) for case in CASES]
+    cases = [run("control-a", "graph")]
     raise SystemExit(0 if check(cases) else 1)

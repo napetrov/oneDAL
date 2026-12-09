@@ -1,538 +1,398 @@
-diff --git a/abicheck/storage/closure_marker_walk.py b/abicheck/storage/closure_marker_walk.py
-index e12d20cc1..ba6b02cb0 100644
---- a/abicheck/storage/closure_marker_walk.py
-+++ b/abicheck/storage/closure_marker_walk.py
-@@ -94,7 +94,12 @@ def _descended(value: object, container: object = None) -> bool:
+diff --git a/abicheck/cli_project.py b/abicheck/cli_project.py
+index 270ab5e7f..11ec98197 100644
+--- a/abicheck/cli_project.py
++++ b/abicheck/cli_project.py
+@@ -73,6 +73,7 @@ from .cli_options import export_options, policy_option, verbose_option
+ from .frontends.cli.options.export import ExportSet
+ from .frontends.cli.options.label import history_label_option
+ from .frontends.cli.project_capture_variants import capture_variants_cmd
++from .frontends.cli.project_pack_baselines import pack_baselines_cmd
+ from .frontends.cli.runtime import _setup_verbosity, emit_export_set
+ from .workflows.extraction import (
+     BindingsFile,
+@@ -97,6 +98,7 @@ def project_group() -> None:
+       history          Derive lifecycle events + coverage from N stored snapshots.
+       capture-variants Capture every declared bundle_variants: variant into
+                        one ProjectSnapshot package.
++      pack-baselines   Share compressed sections across client baselines.
  
+     Most libraries never need this group — it exists for projects that check
+     several targets/build profiles/baseline channels together, wired through
+@@ -765,3 +767,4 @@ def project_history_cmd(
+ # ADR-062 A1.6: defined in frontends/cli/ (this module is near its line cap),
+ # attached here so that module needs no import back into the CLI cycle.
+ project_group.add_command(capture_variants_cmd)
++project_group.add_command(pack_baselines_cmd)
+diff --git a/abicheck/frontends/cli/project_pack_baselines.py b/abicheck/frontends/cli/project_pack_baselines.py
+new file mode 100644
+index 000000000..697c854c0
+--- /dev/null
++++ b/abicheck/frontends/cli/project_pack_baselines.py
+@@ -0,0 +1,35 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Pack captured client baselines for the SDK comparison matrix."""
++
++from pathlib import Path
++
++import click
++
++from ...errors import SnapshotError
++from ...workflows.storage import DEFAULT_PACK_JSON_NODES, pack_client_baselines
++
++
++@click.command("pack-baselines")
++@click.argument("output", type=click.Path(dir_okay=False, path_type=Path))
++@click.argument(
++    "baselines",
++    nargs=-1,
++    required=True,
++    type=click.Path(exists=True, dir_okay=False, path_type=Path),
++)
++@click.option(
++    "--max-json-nodes",
++    type=click.IntRange(min=1),
++    default=DEFAULT_PACK_JSON_NODES,
++    show_default=True,
++    help="JSON allocation budget for each input library snapshot.",
++)
++def pack_baselines_cmd(
++    output: Path, baselines: tuple[Path, ...], max_json_nodes: int
++) -> None:
++    """Pack BundleFacts archives, keyed by their filenames, for compare-clients."""
++    try:
++        pack_client_baselines(output, baselines, max_json_nodes=max_json_nodes)
++    except (OSError, ValueError, SnapshotError) as exc:
++        raise click.ClickException(str(exc)) from exc
++    click.echo(f"Packed {len(baselines)} client baselines into {output}")
+diff --git a/abicheck/storage/bundle_archive.py b/abicheck/storage/bundle_archive.py
+index 22e794c7f..982b811c8 100644
+--- a/abicheck/storage/bundle_archive.py
++++ b/abicheck/storage/bundle_archive.py
+@@ -720,28 +720,25 @@ class BundleArchiveReader:
+             )
+         return value
  
- def _collect_marking(
--    value: object, out: list[str], flagged: set[int], collect: bool = True
-+    value: object,
-+    out: list[str],
-+    flagged: set[int],
-+    collect: bool = True,
+-    def read_blob(
+-        self, content_hash_hex: str, *, max_decoded_bytes: int = DEFAULT_MAX_BLOB_BYTES
++    def read_stored_blob(
++        self, content_hash_hex: str, *, max_bytes: int = DEFAULT_MAX_STORED_BLOB_BYTES
+     ) -> bytes:
+-        """Decompress and return exactly the one blob named by
+-        *content_hash_hex* -- no other archive member is read.
+-
+-        Streams the decompression in bounded chunks against
+-        *max_decoded_bytes* (a bare ``ZstdDecompressor.decompress(data)``
+-        call would allocate the full output regardless). Re-hashes the
+-        decoded payload against *content_hash_hex*. The outer, still-
+-        compressed read is bounded by `DEFAULT_MAX_STORED_BLOB_BYTES`
+-        (independent of *max_decoded_bytes* -- see its own docstring)."""
++        """Read the compressed member with its ZIP CRC and stored-size check."""
+         member = _blob_member_name(content_hash_hex)
+         try:
+-            compressed = self._read_stored_member(
+-                member, max_bytes=DEFAULT_MAX_STORED_BLOB_BYTES
+-            )
++            return self._read_stored_member(member, max_bytes=max_bytes)
+         except KeyError as exc:
+             raise SnapshotError(
+                 f"{self._path}: manifest references blob {content_hash_hex!r} "
+                 f"with no corresponding archive member"
+             ) from exc
++
++    def read_blob(
++        self, content_hash_hex: str, *, max_decoded_bytes: int = DEFAULT_MAX_BLOB_BYTES
++    ) -> bytes:
++        """Decompress one blob within the decoded-size budget and verify its hash."""
++        member = _blob_member_name(content_hash_hex)
++        compressed = self.read_stored_blob(content_hash_hex)
+         zstandard = _zstd_module()
+         decompressor = zstandard.ZstdDecompressor(
+             max_window_size=1 << _ZSTD_MAX_WINDOW_LOG
+diff --git a/abicheck/storage/client_baseline_archive.py b/abicheck/storage/client_baseline_archive.py
+new file mode 100644
+index 000000000..f320be609
+--- /dev/null
++++ b/abicheck/storage/client_baseline_archive.py
+@@ -0,0 +1,217 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Transport several G40 client baselines with shared compressed sections.
++
++Each profile records a G40 manifest. A recipe maps a logical G40 blob
++digest to the ordered hashes of its individually compressed fragments.
++Selecting a profile concatenates those zstd frames inside a regular G40
++ZIP. The existing comparison reader validates and decodes that stream.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import re
++from collections.abc import Iterator, Sequence
++from pathlib import Path
++from typing import Any
++from zipfile import ZIP_STORED, ZipFile
++
++from ..errors import SnapshotError
++from .bundle_archive import (
++    DEFAULT_MAX_BLOB_BYTES,
++    MANIFEST_MEMBER,
++    BundleArchiveReader,
++    BundleArchiveWriter,
++    _blob_member_name,
++)
++from .bundle_facts_archive import (
++    BUNDLE_ARCHIVE_SCHEMA_VERSION,
++    DEFAULT_MAX_BUNDLE_DECODED_BYTES,
++    DEFAULT_MAX_LIBRARY_COUNT,
++)
++from .bundle_facts_validation import (
++    load_bundle_facts_blob_json,
++    require_int_schema_version,
++    validate_bundle_archive_artifact_type,
++)
++from .zip_member import deterministic_zipinfo
++
++CLIENT_BASELINE_ARCHIVE_TYPE = "abicheck.client-baselines"
++CLIENT_BASELINE_ARCHIVE_VERSION = 1
++DEFAULT_PACK_JSON_NODES = 25_000_000
++_PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
++_DIGEST = re.compile(r"[0-9a-f]{64}")
++_METADATA_BLOBS = ("manifest_blob", "public_surface_blob")
++
++
++def _hash(value: object) -> str:
++    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
++        raise SnapshotError(f"Invalid baseline object digest {value!r}")
++    return value
++
++
++def _library_blobs(manifest: dict[str, Any], path: Path) -> dict[str, str]:
++    validate_bundle_archive_artifact_type(manifest, path=path)
++    version = require_int_schema_version(
++        manifest.get("schema_version"), field="schema_version", path=path
++    )
++    if version != BUNDLE_ARCHIVE_SCHEMA_VERSION:
++        raise SnapshotError(f"{path}: unsupported bundle archive version {version}")
++    blobs = manifest.get("library_blobs")
++    if not isinstance(blobs, dict) or len(blobs) > DEFAULT_MAX_LIBRARY_COUNT:
++        raise SnapshotError(f"{path}: expected a bounded library_blobs mapping")
++    return {name: _hash(digest) for name, digest in blobs.items()}
++
++
++def _compact(value: object) -> bytes:
++    return json.dumps(value, separators=(",", ":")).encode("ascii")
++
++
++def _fragments(document: dict[str, Any], raw: bytes) -> Iterator[bytes]:
++    sections = document.get("sections")
++    if not isinstance(sections, dict):
++        yield raw
++        return
++    header = _compact(
++        {key: value for key, value in document.items() if key != "sections"}
++    )
++    yield header[:-1] + (b"," if len(header) > 2 else b"") + b'"sections":{'
++    for index, (name, section) in enumerate(sections.items()):
++        yield (b"," if index else b"") + _compact(name) + b":"
++        yield _compact(section)
++    yield b"}}"
++
++
++def _pack_profile(
++    source: Path,
++    writer: BundleArchiveWriter,
++    recipes: dict[str, tuple[str, ...]],
++    translated: dict[str, tuple[str, int]],
++    max_json_nodes: int,
++) -> dict[str, Any]:
++    budget = DEFAULT_MAX_BUNDLE_DECODED_BYTES
++    packed_size = 0
++    with BundleArchiveReader.open(source) as reader:
++        manifest = reader.read_manifest()
++        libraries = _library_blobs(manifest, source)
++        for name, digest in libraries.items():
++            raw = reader.read_blob(digest, max_decoded_bytes=budget)
++            budget -= len(raw)
++            cached = translated.get(digest)
++            if cached is None:
++                document = load_bundle_facts_blob_json(
++                    raw,
++                    max_json_object_nodes=max_json_nodes,
++                    path=source,
++                    description=name,
++                )
++                if not isinstance(document, dict):
++                    raise SnapshotError(
++                        f"{source}: library {name!r} must hold a snapshot object"
++                    )
++                logical = hashlib.sha256()
++                frames = []
++                size = 0
++                for part in _fragments(document, raw):
++                    logical.update(part)
++                    frames.append(writer.put_blob(part))
++                    size += len(part)
++                del document, part
++                result = logical.hexdigest()
++                recipes.setdefault(result, tuple(frames))
++                cached = translated[digest] = result, size
++            libraries[name] = cached[0]
++            packed_size += cached[1]
++            del raw
++        for field in _METADATA_BLOBS:
++            value = manifest.get(field)
++            if value is not None:
++                raw = reader.read_blob(_hash(value), max_decoded_bytes=budget)
++                budget -= len(raw)
++                packed_size += len(raw)
++                recipes.setdefault(value, (writer.put_blob(raw),))
++    if packed_size > DEFAULT_MAX_BUNDLE_DECODED_BYTES:
++        raise SnapshotError(f"{source}: packed baseline exceeds the decoded-size limit")
++    return {**manifest, "library_blobs": libraries}
++
++
++def pack_client_baselines(
++    output: Path,
++    sources: Sequence[Path],
 +    *,
-+    predicate: _Callable[[str], bool] = _may_hold_marker,
- ) -> None:
-     """:func:`_collect_strings` over *value*, also recording in *flagged*
-     the ``id`` of every hand-off subtree that may hold a marker.
-@@ -111,7 +116,7 @@ def _collect_marking(
-     """
-     if isinstance(value, list):
-         for item in value:
--            if _collect_and_flag(item, out, _may_hold_marker, collect=collect):
-+            if _collect_and_flag(item, out, predicate, collect=collect):
-                 flagged.add(id(item))
-         return
-     if type(value) is dict or _other_mapping(value):
-@@ -120,11 +125,11 @@ def _collect_marking(
-                 (isinstance(k, str) and not isinstance(k, _Enum))
-                 or (_dataclasses.is_dataclass(k) and not isinstance(k, type))
-             )
--            if _collect_and_flag(k, out, _may_hold_marker, collect=key_collected):
-+            if _collect_and_flag(k, out, predicate, collect=key_collected):
-                 flagged.add(id(k))
-             if _descended(v, value):
--                _collect_marking(v, out, flagged, collect)
--            elif _collect_and_flag(v, out, _may_hold_marker, collect=collect):
-+                _collect_marking(v, out, flagged, collect, predicate=predicate)
-+            elif _collect_and_flag(v, out, predicate, collect=collect):
-                 flagged.add(id(v))
-         return
-     if _handoff_dataclass(value):
-@@ -134,10 +139,14 @@ def _collect_marking(
-             if excluded:
-                 continue
-             _collect_marking(
--                getattr(value, name), out, flagged, collect and name in collected
-+                getattr(value, name),
-+                out,
-+                flagged,
-+                collect and name in collected,
-+                predicate=predicate,
-             )
-         return
--    if _collect_and_flag(value, out, _may_hold_marker, collect=collect):
-+    if _collect_and_flag(value, out, predicate, collect=collect):
-         flagged.add(id(value))
++    max_json_nodes: int = DEFAULT_PACK_JSON_NODES,
++) -> None:
++    """Publish one shared archive. Each input filename is its profile key."""
++    names = [path.name for path in sources]
++    if (
++        not names
++        or len(set(names)) != len(names)
++        or any(not _PROFILE_NAME.fullmatch(name) for name in names)
++    ):
++        raise SnapshotError("Baseline profile filenames must be distinct and portable")
++    if output.resolve() in {source.resolve() for source in sources}:
++        raise SnapshotError("Baseline output must be separate from its inputs")
++    recipes: dict[str, tuple[str, ...]] = {}
++    translated: dict[str, tuple[str, int]] = {}
++    with BundleArchiveWriter(output) as writer:
++        profiles = {
++            source.name: _pack_profile(
++                source, writer, recipes, translated, max_json_nodes
++            )
++            for source in sorted(sources, key=lambda path: path.name)
++        }
++        writer.write_manifest(
++            {
++                "artifact_type": CLIENT_BASELINE_ARCHIVE_TYPE,
++                "schema_version": CLIENT_BASELINE_ARCHIVE_VERSION,
++                "profiles": profiles,
++                "recipes": recipes,
++            }
++        )
++
++
++def stage_client_baseline(
++    reader: BundleArchiveReader, source: Path, profile: str, destination: Path
++) -> None:
++    """Stage only *profile* in a private directory without inflating its frames."""
++    index = reader.read_manifest()
++    if index.get("artifact_type") != CLIENT_BASELINE_ARCHIVE_TYPE:
++        raise SnapshotError(f"Expected a single file named {profile!r} in {source}")
++    version = require_int_schema_version(
++        index.get("schema_version"), field="schema_version", path=source
++    )
++    if version != CLIENT_BASELINE_ARCHIVE_VERSION:
++        raise SnapshotError(
++            f"{source}: unsupported client baseline archive version {version}"
++        )
++    profiles = index.get("profiles")
++    recipes = index.get("recipes")
++    if not isinstance(profiles, dict) or not isinstance(recipes, dict):
++        raise SnapshotError(f"{source}: invalid client baseline index")
++    manifest = profiles.get(profile)
++    if not isinstance(manifest, dict):
++        raise SnapshotError(f"{source}: no baseline profile named {profile!r}")
++    blobs = set(_library_blobs(manifest, source).values())
++    blobs.update(
++        _hash(manifest[field])
++        for field in _METADATA_BLOBS
++        if manifest.get(field) is not None
++    )
++    plans = {}
++    for digest in sorted(blobs):
++        frames = recipes.get(digest)
++        if not isinstance(frames, list) or not frames:
++            raise SnapshotError(f"{source}: missing baseline recipe for {digest}")
++        plans[digest] = [_hash(frame) for frame in frames]
++    budget = DEFAULT_MAX_BLOB_BYTES
++    with ZipFile(destination, "x", compression=ZIP_STORED) as staged:
++        staged.writestr(deterministic_zipinfo(MANIFEST_MEMBER), _compact(manifest))
++        for digest, frames in plans.items():
++            with staged.open(
++                deterministic_zipinfo(_blob_member_name(digest)), "w"
++            ) as blob:
++                for frame in frames:
++                    stored = reader.read_stored_blob(frame, max_bytes=budget)
++                    budget -= len(stored)
++                    blob.write(stored)
+diff --git a/abicheck/workflows/client_matrix.py b/abicheck/workflows/client_matrix.py
+index 188d84799..afbe6a368 100644
+--- a/abicheck/workflows/client_matrix.py
++++ b/abicheck/workflows/client_matrix.py
+@@ -18,8 +18,14 @@ from zipfile import BadZipFile, ZipFile
+ from ..deadline import run_bounded
+ from ..errors import SnapshotError
+ from ..process_resources import BudgetedExecutor, mem_cap
+-from ..storage.bundle_archive import DEFAULT_MAX_BLOB_BYTES, MAX_ARCHIVE_MEMBERS
++from ..storage.bundle_archive import (
++    DEFAULT_MAX_BLOB_BYTES,
++    MANIFEST_MEMBER,
++    MAX_ARCHIVE_MEMBERS,
++    BundleArchiveReader,
++)
+ from ..storage.bundle_archive_cd_guard import reject_absurd_central_directory
++from ..storage.client_baseline_archive import stage_client_baseline
+ from .bundle_facts_library_overrides import RELEASE_PROFILE_SELECTION_SCHEMA
  
  
-diff --git a/abicheck/storage/closure_marking.py b/abicheck/storage/closure_marking.py
-index 39dff27ac..2dac89c3d 100644
---- a/abicheck/storage/closure_marking.py
-+++ b/abicheck/storage/closure_marking.py
-@@ -39,6 +39,7 @@ from collections.abc import Iterator
- from contextvars import ContextVar
- from typing import TypeVar
- 
-+from ..name_classification import has_anonymous_type_location
- from .closure_identity import (
-     _LAMBDA_IDENTITY_FIELDS,
-     _container_of,
-@@ -46,7 +47,7 @@ from .closure_identity import (
-     _has_any_marker,
-     _renumber_collected,
+@@ -80,6 +86,13 @@ def _baseline_file(client: ClientProfile, cache: Path) -> Path:
+         )
+         with ZipFile(stream) as archive:
+             entries = [item for item in archive.infolist() if item.filename == member]
++            if not entries and MANIFEST_MEMBER in archive.namelist():
++                destination.parent.mkdir(parents=True, exist_ok=True)
++                with BundleArchiveReader.from_open_file(
++                    stream, client.baseline
++                ) as reader:
++                    stage_client_baseline(reader, client.baseline, member, destination)
++                return destination
+             if len(entries) != 1 or entries[0].is_dir():
+                 raise ValueError(
+                     f"Expected a single file named {member!r} in {client.baseline}"
+diff --git a/abicheck/workflows/storage.py b/abicheck/workflows/storage.py
+index 0db597d2d..3a804857e 100644
+--- a/abicheck/workflows/storage.py
++++ b/abicheck/workflows/storage.py
+@@ -52,6 +52,10 @@ from ..snapshot_io import (
+     resolve_write_compression,
+     write_snapshot_text,
  )
--from .closure_marker_walk import _collect_marking
-+from .closure_marker_walk import _collect_marking, _may_hold_marker
- 
- _SnapshotT = TypeVar("_SnapshotT")
- 
-@@ -134,13 +135,24 @@ class ClosureIdentityMarking:
-         return _has_any_marker(self.strings)
- 
- 
--def collect_closure_identity_marking(snapshot: object) -> ClosureIdentityMarking:
-+def _may_hold_marker_or_location(text: str) -> bool:
-+    return "(" in text and (
-+        _may_hold_marker(text) or ("at" in text and has_anonymous_type_location(text))
-+    )
-+
-+
-+def collect_closure_identity_marking(
-+    snapshot: object, *, include_raw_locations: bool = False
-+) -> ClosureIdentityMarking:
-     """The single walk `renumber_anonymous_closure_identities` begins with."""
-     containers = [_container_of(snapshot, name) for name in _LAMBDA_IDENTITY_FIELDS]
-     strings: list[str] = []
-     flagged: set[int] = set()
-+    predicate = (
-+        _may_hold_marker_or_location if include_raw_locations else _may_hold_marker
-+    )
-     for container in containers:
--        _collect_marking(container, strings, flagged)
-+        _collect_marking(container, strings, flagged, predicate=predicate)
-     return ClosureIdentityMarking(containers, strings, flagged)
- 
- 
-diff --git a/abicheck/storage/dto.py b/abicheck/storage/dto.py
-index 7e9b58530..b51001332 100644
---- a/abicheck/storage/dto.py
-+++ b/abicheck/storage/dto.py
-@@ -100,6 +100,7 @@ __all__ = [
-     "legacy_section_from_dto",
-     "legacy_section_to_dto",
-     "migrate_section_dto",
-+    "migrated_section_payload",
-     "provenance_from_dto",
-     "provenance_to_dto",
-     "semantic_ir_from_dto",
-@@ -640,15 +641,21 @@ def _decode_current(dto: SectionDTO, kind: str, codec: _SectionCodec[_S]) -> _S:
-     """Decode a migrated section from a detached, canonical dict/list tree."""
-     if dto.section_kind != kind:
-         raise ValueError(f"expected section kind {kind!r}, got {dto.section_kind!r}")
--    migrated = _migrated_payload(dto, SECTION_SCHEMA_VERSIONS[kind])
-+    payload = migrated_section_payload(dto)
-+    with canonical_input_trusted():
-+        return codec.from_document(payload)
-+
-+
-+def migrated_section_payload(dto: SectionDTO) -> dict[str, Any]:
-+    """Return an owned canonical document after running the DTO migrations."""
-+    migrated = _migrated_payload(dto, SECTION_SCHEMA_VERSIONS[dto.section_kind])
-     # A validating migration returns the original canonical, frozen payload.
-     # A migration that adds data must still pass canonical validation.
-     payload = (
-         _unfreeze(migrated) if migrated is dto.payload else canonical_form(migrated)
-     )
-     assert isinstance(payload, dict)
--    with canonical_input_trusted():
--        return codec.from_document(payload)
-+    return payload
- 
- 
- def types_from_dto(dto: SectionDTO) -> TypesSection:
-diff --git a/abicheck/storage/graph_table_codec.py b/abicheck/storage/graph_table_codec.py
-index a4072202e..e1968e363 100644
---- a/abicheck/storage/graph_table_codec.py
-+++ b/abicheck/storage/graph_table_codec.py
-@@ -77,10 +77,11 @@ with ``from_dict`` exactly as before.
- from __future__ import annotations
- 
- import copy
--from collections.abc import Mapping
-+from collections.abc import Iterator, Mapping
- from typing import TYPE_CHECKING, Any
- 
- if TYPE_CHECKING:
-+    from ..model.graph_facts import GraphEdge, GraphNode
-     from ..model.source_graph import SourceGraphSummary
++from ..storage.client_baseline_archive import (
++    DEFAULT_PACK_JSON_NODES,
++    pack_client_baselines,
++)
+ from ..storage.project_package_archive import (
+     is_project_package_archive,
+     pack_project_package,
+@@ -93,6 +97,7 @@ def sectioned_payload(payload: dict[str, Any], max_known_schema_version: int) ->
  
  __all__ = [
-@@ -391,7 +392,7 @@ def decode_graph_table(payload: Mapping[str, Any]) -> SourceGraphSummary:
- 
- def _decode_entities(
-     payload: Mapping[str, Any],
--) -> tuple[dict[str, Any], list[Any], list[Any]]:
-+) -> tuple[dict[str, Any], Iterator[GraphNode], Iterator[GraphEdge]]:
-     """The graph-level fields, nodes and edges *payload* encodes, built
-     directly rather than through per-entity pre-v49 ``to_dict()`` dicts.
- 
-@@ -405,10 +406,10 @@ def _decode_entities(
-       gated on the entity's kind) but shares the row's ``attrs`` dict when
-       every value is a scalar, since ``_normalize_identity_attrs`` is
-       copy-on-write; a nested value is still deep-copied per entity;
--    * an edge is not resolved here: :meth:`SourceGraphSummary.add_edge`
--      resolves every edge unconditionally, and ``GraphEdge.from_dict``'s
--      earlier resolve was overwritten by it. A node keeps its resolve,
--      because ``add_node`` merges a coalesced duplicate's facts as given.
-+    * materialize rows directly into the graph as it registers them.
-+      Registration normalizes ids and resolves facts, so ordinary rows do
-+      not need those operations here as well. Aliased nodes retain the
-+      pre-alias normalization of their labels and identity facts.
-     """
-     from ..model.graph_facts import (
-         GraphEdge,
-@@ -425,6 +426,8 @@ def _decode_entities(
-     read = _Reader(payload)
-     node_cols = _columns(payload, "nodes", _NODE_COLUMNS)
-     edge_cols = _columns(payload, "edges", _EDGE_COLUMNS)
-+    fields = {name: payload[name] for name in _SCALAR_FIELDS if name in payload}
-+    aliases = {str(key) for key in dict(fields.get("identity_aliases") or {})}
-     decoded: dict[int, tuple[str, str, dict[str, Any], bool]] = {}
- 
-     def fact_row(index: Any, where: str) -> tuple[str, str, dict[str, Any], bool]:
-@@ -457,24 +460,27 @@ def _decode_entities(
-             for producer, confidence, attrs, flat in rows
-         ]
- 
--    nodes = []
--    for i, k, lb, f in zip(*node_cols):
--        node = GraphNode(
--            id=_normalize_if_decl_or_type(read.string(i, "nodes.id")),
--            kind=read.string(k, "nodes.kind"),
--            label=read.string(lb, "nodes.label"),
--            facts=facts(f, "nodes.facts"),
--        )
--        ensure_facts_and_resolve(node)
--        nodes.append(node)
--    edges = [
--        GraphEdge(
--            src=_normalize_if_decl_or_type(read.string(src, "edges.src")),
--            dst=_normalize_if_decl_or_type(read.string(d, "edges.dst")),
--            kind=read.string(k, "edges.kind"),
--            facts=facts(f, "edges.facts"),
--        )
--        for src, d, k, f in zip(*edge_cols)
--    ]
--    fields = {name: payload[name] for name in _SCALAR_FIELDS if name in payload}
--    return fields, nodes, edges
-+    def nodes() -> Iterator[GraphNode]:
-+        for node_id, kind, label, fact in zip(*node_cols):
-+            node = GraphNode(
-+                id=read.string(node_id, "nodes.id"),
-+                kind=read.string(kind, "nodes.kind"),
-+                label=read.string(label, "nodes.label"),
-+                facts=facts(fact, "nodes.facts"),
-+            )
-+            if aliases:
-+                node.id = _normalize_if_decl_or_type(node.id)
-+                if node.id in aliases:
-+                    ensure_facts_and_resolve(node)
-+            yield node
-+
-+    def edges() -> Iterator[GraphEdge]:
-+        for src, dst, kind, fact in zip(*edge_cols):
-+            yield GraphEdge(
-+                src=read.string(src, "edges.src"),
-+                dst=read.string(dst, "edges.dst"),
-+                kind=read.string(kind, "edges.kind"),
-+                facts=facts(fact, "edges.facts"),
-+            )
-+
-+    return fields, nodes(), edges()
-diff --git a/abicheck/storage/import_v1.py b/abicheck/storage/import_v1.py
-index a999fe531..c639ec4f3 100644
---- a/abicheck/storage/import_v1.py
-+++ b/abicheck/storage/import_v1.py
-@@ -127,26 +127,11 @@ from .dto import (
-     SEMANTIC_IR_SECTION_KIND,
-     TYPES_SECTION_KIND,
-     SectionDTO,
--    binary_from_dto,
--    binary_to_dto,
--    build_from_dto,
--    build_to_dto,
--    debug_from_dto,
--    debug_to_dto,
--    declarations_from_dto,
--    declarations_to_dto,
--    graph_from_dto,
--    graph_to_dto,
--    layout_from_dto,
--    layout_to_dto,
-     legacy_section_from_dto,
-     legacy_section_to_dto,
--    provenance_from_dto,
--    provenance_to_dto,
-+    migrated_section_payload,
-     semantic_ir_from_dto,
-     semantic_ir_to_dto,
--    types_from_dto,
--    types_to_dto,
- )
- from .evidence_digest import evidence_digest_of_document
- from .generation_ledger import FactGenerations
-@@ -184,57 +169,7 @@ from .wire_extensions import (
-     section_blocking_reason,
- )
- 
--#: ADR-063 Track 4 (8B), third slice: one entry per `LEGACY_SECTION_KINDS`
--#: member that has its own dedicated DTO -- every one of them, as of this
--#: slice. Keyed by section kind, each value is `(to_dto, from_dto)`: `to_dto`
--#: takes a section's own already-split payload mapping and returns a
--#: `SectionDTO` (via that section's `from_document` + `*_to_dto`, mirroring
--#: `types_to_dto(TypesSection.from_document(payload))`'s own shape);
--#: `from_dto` is the matching `*_from_dto` function, taking a `SectionDTO`
--#: back to the typed domain object. A registry here (rather than a growing
--#: `if`/`elif` chain in both `import_legacy_snapshot` and
--#: `export_legacy_snapshot`) is what keeps adding a ninth section's own DTO
--#: a one-line addition instead of a second edit in two functions each time.
--_LEGACY_SECTION_CODECS: Mapping[
--    str, tuple[Callable[[Mapping[str, Any]], SectionDTO], Callable[[SectionDTO], Any]]
--] = {
--    TYPES_SECTION_KIND: (
--        lambda payload: types_to_dto(TypesSection.from_document(payload)),
--        types_from_dto,
--    ),
--    GRAPH_SECTION_KIND: (
--        lambda payload: graph_to_dto(GraphSection.from_document(payload)),
--        graph_from_dto,
--    ),
--    BINARY_SECTION_KIND: (
--        lambda payload: binary_to_dto(BinarySection.from_document(payload)),
--        binary_from_dto,
--    ),
--    DECLARATIONS_SECTION_KIND: (
--        lambda payload: declarations_to_dto(DeclarationsSection.from_document(payload)),
--        declarations_from_dto,
--    ),
--    LAYOUT_SECTION_KIND: (
--        lambda payload: layout_to_dto(LayoutSection.from_document(payload)),
--        layout_from_dto,
--    ),
--    DEBUG_SECTION_KIND: (
--        lambda payload: debug_to_dto(DebugSection.from_document(payload)),
--        debug_from_dto,
--    ),
--    BUILD_SECTION_KIND: (
--        lambda payload: build_to_dto(BuildSection.from_document(payload)),
--        build_from_dto,
--    ),
--    PROVENANCE_SECTION_KIND: (
--        lambda payload: provenance_to_dto(ProvenanceSection.from_document(payload)),
--        provenance_from_dto,
--    ),
--}
--
--#: The codec class behind each `_LEGACY_SECTION_CODECS` entry, for
--#: `export_legacy_sections`' current-version fast path and the generated
--#: wire-contract inventory (`tests/_wire_inventory.py`).
-+#: Validated document codecs for the section reader, writer and wire inventory.
- LEGACY_SECTION_DOCUMENT_CODECS: Mapping[str, Any] = {
-     TYPES_SECTION_KIND: TypesSection,
-     GRAPH_SECTION_KIND: GraphSection,
-@@ -539,7 +474,7 @@ def legacy_section_dto_dict(
-     *shared*: as `legacy_section_dtos`' *document_encoded_here*.
-     """
-     # ADR-063 Track 4 (8B): every `LEGACY_SECTION_KINDS` member has its own
--    # DTO (`_LEGACY_SECTION_CODECS`); the fallback is for a future kind.
-+    # DTO; the fallback is for a future kind.
-     document_codec = LEGACY_SECTION_DOCUMENT_CODECS.get(section_kind)
-     if document_codec is None:
-         return legacy_section_to_dto(section_kind, payload).to_dict()
-@@ -646,7 +581,9 @@ def _graph_section_loader(
-         else:
-             dto = SectionDTO.from_dict(raw)
-             _check_section_kind(dto, GRAPH_SECTION_KIND, artifact_id, locator)
--            graph = graph_from_dto(dto).to_document()["surface_graph"]
-+            graph = _owned_document(GraphSection, migrated_section_payload(dto))[
-+                "surface_graph"
-+            ]
-         if not isinstance(graph, dict):  # GraphSection guarantees a mapping
-             raise ValueError("a 'graph' section decoded to a non-mapping graph")
-         return graph
-@@ -755,17 +692,10 @@ def export_legacy_sections(
-             ir, conflicts = semantic_ir_from_dto(dto)
-             document.update(semantic_ir_to_document(ir, conflicts))
-             continue
--        codec = _LEGACY_SECTION_CODECS.get(section_kind)
--        if codec is not None:
--            # Every dedicated section DTO's own `from_document` already
--            # refuses a missing required field (or a malformed payload)
--            # structurally -- `TypesSection`/`GraphSection`'s docstrings
--            # made this point first; it generalizes identically to the
--            # remaining six. The `missing_required_section_fields` check the
--            # generic branch below still needs is therefore redundant here,
--            # so there is nothing further to check before merging.
--            _to_dto_fn, from_dto_fn = codec
--            document.update(from_dto_fn(dto).to_document())
-+        if document_codec is not None:
-+            document.update(
-+                _owned_document(document_codec, migrated_section_payload(dto))
-+            )
-         else:
-             payload = legacy_section_from_dto(dto)
-             # A section whose *object* hashes and decodes fine can still
-diff --git a/abicheck/storage/json_budget.py b/abicheck/storage/json_budget.py
-index 0cd118c86..aa28db447 100644
---- a/abicheck/storage/json_budget.py
-+++ b/abicheck/storage/json_budget.py
-@@ -78,6 +78,7 @@ _CONTAINER_TOKEN_RE = re.compile(
- 
- #: The non-string, non-bracket tokens of :data:`_CONTAINER_TOKEN_RE`.
- _NUMBER_OR_LITERAL_RE = re.compile(rb"-?\d[\d.eE+-]*|true|false|null")
-+_ESCAPED_PAIR = re.compile(rb"\\(?:.|$)", re.DOTALL)
- _WORD_CHARS = b"0123456789.eE+-truefalsn"
- #: Keeps the bytes a number or literal can contain; every other byte
- #: becomes a space, so ``split()`` yields the candidate tokens.
-@@ -153,12 +154,31 @@ def check_json_container_budget(
-     _check_token_by_token(raw, max_container_nodes)
- 
- 
-+def _mask_string_escapes(chunk: bytes) -> bytes | None:
-+    """Hide escaped quotes from split(), without moving any chunk offsets.
-+
-+    The token scanner treats any backslash pair inside a string as part of
-+    that string. An escape outside a string needs the original scanner.
-+    """
-+    masked = bytearray(chunk)
-+    inside = False
-+    previous = 0
-+    for match in _ESCAPED_PAIR.finditer(chunk):
-+        start, end = match.span()
-+        inside ^= bool(chunk.count(b'"', previous, start) % 2)
-+        if not inside:
-+            return None
-+        masked[start:end] = b"__"[: end - start]
-+        previous = end
-+    return bytes(masked)
-+
-+
- def _within_budget(raw: bytes, max_container_nodes: int) -> bool:
-     """Whether *raw* is inside both budgets, decided without a per-byte
-     Python or regex step.
- 
--    Applies only when *raw* holds no backslash: then every string runs from
--    one quote to the next, so ``split(b'"')`` finds them all. The text
-+    After masking escape pairs inside strings, every string runs from one
-+    quote to the next, so ``split(b'"')`` finds them all. The text
-     between strings is split into words on every byte a number or literal
-     cannot contain; each distinct word must be exactly one number or
-     literal, which is then one token of :data:`_CONTAINER_TOKEN_RE`'s scan.
-@@ -175,25 +195,28 @@ def _within_budget(raw: bytes, max_container_nodes: int) -> bool:
-     pos = 0
-     size = len(raw)
-     # Chunked so the work and memory before a budget is known exceeded stay
--    # bounded by the chunk, not by *raw*: a chunk always ends just after a
--    # quote that closes a string (or at the end), so no string is cut. A
--    # word cut at a chunk end can only be over-counted or read as invalid,
--    # and both answer False -- the exact token loop then decides.
-+    # bounded by the chunk, not by *raw*. Leave an unfinished string or
-+    # word for the next chunk. If a whole chunk cannot advance, the token
-+    # scan can read the long token without copying it into the fast path.
-     while pos < size:
-         end = min(pos + _FAST_PATH_CHUNK, size)
--        if raw.count(b'"', pos, end) % 2:
--            # Extend to the closing quote, at most one more chunk: a longer
--            # (or unterminated) string goes to the token loop.
--            close = raw.find(b'"', end, pos + 2 * _FAST_PATH_CHUNK)
--            if close < 0:
--                return False
--            end = close + 1
-         chunk = raw[pos:end]
-         if b"\\" in chunk:
-+            masked = _mask_string_escapes(chunk)
-+            if masked is None:
-+                return False
-+            chunk = masked
-+        if chunk.count(b'"') % 2:
-+            if end == size:
-+                return False
-+            chunk = chunk[: chunk.rfind(b'"')]
-+        elif end < size and raw[end] in _WORD_CHARS:
-+            chunk = chunk.rstrip(_WORD_CHARS)
-+        if not chunk:
-             return False
-+        pos += len(chunk)
-         parts = chunk.split(b'"')
-         del chunk
--        pos = end
-         tokens += len(parts) // 2
-         # Joined with a separator so the tokens on either side of a
-         # string stay apart.
-diff --git a/abicheck/storage/section_payload.py b/abicheck/storage/section_payload.py
-index 5671a299d..a85d1f935 100644
---- a/abicheck/storage/section_payload.py
-+++ b/abicheck/storage/section_payload.py
-@@ -123,6 +123,8 @@ def current_section_payload(
-         owned = input_is_owned()
-     if owned and type(payload) is dict and is_canonical_tree(payload):
-         return header.section_kind, payload
--    canonical = canonical_form(payload)
-+    # The archive owns this JSON tree. If only a few records need
-+    # canonicalization, preserve every already-canonical subtree.
-+    canonical = canonical_form_shared(payload) if owned else canonical_form(payload)
-     assert isinstance(canonical, dict)
-     return header.section_kind, canonical
-diff --git a/abicheck/storage/snapshot_load_normalization.py b/abicheck/storage/snapshot_load_normalization.py
-index 1e114ce9d..92eced056 100644
---- a/abicheck/storage/snapshot_load_normalization.py
-+++ b/abicheck/storage/snapshot_load_normalization.py
-@@ -53,6 +53,7 @@ from .closure_identity import (
-     _set_identity_container,
-     renumber_anonymous_closure_identities,
- )
-+from .closure_marker_walk import _rewrite_marked_subtrees
- from .closure_marking import (
-     collect_closure_identity_marking,
-     defer_active,
-@@ -92,14 +93,21 @@ def normalize_and_renumber_closure_identities_on_load(
-     if defer_active():
-         normalize_anonymous_type_spellings_on_load(snapshot)
-         return renumber_anonymous_closure_identities(snapshot)
--    marking = collect_closure_identity_marking(snapshot)
-+    marking = collect_closure_identity_marking(snapshot, include_raw_locations=True)
-     if not marking.has_marker or not any(
-         has_anonymous_type_location(s) for s in marking.strings
-     ):
-         # No raw ``at <path>`` spelling: the strip would rewrite nothing, so
-         # the marking is still valid and its walk is not repeated.
-         return renumber_with_marking(snapshot, marking)
--    _strip_anonymous_type_locations(snapshot, marking.containers)
-+    for name, container in zip(
-+        _LAMBDA_IDENTITY_FIELDS, marking.containers, strict=True
-+    ):
-+        rewritten = _rewrite_marked_subtrees(
-+            container, strip_anonymous_type_location, marking.flagged
-+        )
-+        if rewritten is not container:
-+            _set_identity_container(snapshot, name, rewritten)
-     return renumber_anonymous_closure_identities(snapshot)
- 
- 
-diff --git a/abicheck/storage/surface_graph_codec.py b/abicheck/storage/surface_graph_codec.py
-index 55e06123c..8153e3b24 100644
---- a/abicheck/storage/surface_graph_codec.py
-+++ b/abicheck/storage/surface_graph_codec.py
-@@ -60,6 +60,7 @@ from collections.abc import Callable
- from typing import TYPE_CHECKING, Any
- 
- from ..model.lazy_graph import PendingGraph, set_pending_graph
-+from .canonical import input_is_owned
- from .graph_table_codec import decode_graph_table, encode_graph_table, is_graph_table
- 
- if TYPE_CHECKING:
-@@ -159,9 +160,9 @@ def decode_surface_graph(d: dict[str, Any], snap: AbiSnapshot) -> None:
-     if isinstance(raw, DeferredGraphPayload):
-         load_payload = raw.load
-     elif isinstance(raw, dict):
--        # Detached: the graph decodes later, and a caller may reuse or
--        # mutate the document it handed in after the load returns.
--        load_payload = _constant(copy.deepcopy(raw))
-+        # Archive JSON is already private. The public dict loader still
-+        # detaches its input because the graph decodes after it returns.
-+        load_payload = _constant(raw if input_is_owned() else copy.deepcopy(raw))
-     else:
-         return
-     cell = PendingGraph(GraphPayloadDecoder(load_payload))
+     "_COMPRESSED_SUFFIXES",
++    "DEFAULT_PACK_JSON_NODES",
+     "SnapshotCompression",
+     "attach_write_carriers",
+     "bounded_decoded_prefix",
+@@ -101,6 +106,7 @@ __all__ = [
+     "is_project_package_archive",
+     "is_project_snapshot_package_dir",
+     "is_sectioned_document",
++    "pack_client_baselines",
+     "pack_project_package",
+     "read_legacy_snapshot_document",
+     "resolve_write_compression",

@@ -20,5 +20,7 @@ jobs:
                   if "_dpc" not in library["library"]:
                       continue
                   print("::notice::" + json.dumps(dict(profile=file.name, library=library["library"],
-                      provenance=library.get("input_provenance"), assurance=library.get("analysis_assurance")), separators=(",", ":")), flush=True)
+                      fields=sorted(library),
+                      new_fields=sorted(library.get("input_provenance", {}).get("new", {})),
+                      limitations=[x for x in json.dumps(library).split('"') if any(term in x.lower() for term in ("layout pass", "builtin abi", "extraction limitation", "could not parse"))][:8]), separators=(",", ":")), flush=True)
           PY

@@ -62,7 +62,7 @@ jobs:
       - name: Instrument comparison and install the sampling profiler
         run: |
           python3 -m venv "$RUNNER_TEMP/profile-tools"
-          "$RUNNER_TEMP/profile-tools/bin/pip" install py-spy==0.4.1
+          "$RUNNER_TEMP/profile-tools/bin/pip" install py-spy==0.4.4
           echo "$RUNNER_TEMP/profile-tools/bin" >> "$GITHUB_PATH"
           sed -i 's@^        "\$python" -I -m abicheck compare-clients@        py-spy record --rate 20 --subprocesses --format raw --output "$RUNNER_TEMP/onedal-profile.folded" -- "$python" -I -m abicheck compare-clients@' checker/actions/compare-clients/action.yml
           grep -F 'py-spy record' checker/actions/compare-clients/action.yml
@@ -76,6 +76,8 @@ jobs:
             mv abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip release-baseline.zip
           fi
       - name: Compare the candidate SDK
+        env:
+          ABICHECK_MEMORY_TRACE: ${{ runner.temp }}/onedal-timeline.jsonl
         uses: ./checker/actions/compare-clients
         with:
           sdk: candidate/daal/latest
@@ -89,6 +91,8 @@ jobs:
         run: |
           python3 .github/abicheck/summarize-samples.py "$RUNNER_TEMP/onedal-profile.folded"
           cp "$RUNNER_TEMP/onedal-profile.folded" reports/
+          cp "$RUNNER_TEMP/onedal-timeline.jsonl" reports/
+          python3 .github/abicheck/summarize-timeline.py "$RUNNER_TEMP/onedal-timeline.jsonl"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

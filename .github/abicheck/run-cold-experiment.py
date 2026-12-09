@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import statistics
 import subprocess
 import sys
@@ -77,6 +78,9 @@ def timings(trace):
         {k: row[k] for k in ("member", "pid", "start", "wall")}
         for row in by_stage["member_total"]
     ]
+    groups["dumps_by_library"] = Counter(
+        row["member"] for row in by_stage["live_dump"]
+    )
     groups["graph_stacks"] = Counter(
         " → ".join(row["caller"][:9]) for row in by_stage["graph_decode"]
     )
@@ -136,9 +140,18 @@ def run(case, features):
     (results / "measurement.json").write_text(json.dumps(summary, indent=2))
     notice = dict(summary)
     notice["timings"] = {k: v for k, v in summary.get("timings", {}).items() if k != "members"}
+    if "timings" in notice:
+        for group in ("members", "graph_stacks", "missing_deps", "publish"):
+            extra = notice["timings"].pop(group, ())
+            if group == "members":
+                continue
+            for key, value in dict(extra).items():
+                print("::notice::" + encode({"variant": case, "trace": group,
+                                            "stack": key, "count": value}), flush=True)
     print("::notice::" + encode(notice), flush=True)
     if code or len(paths) != 2:
         print("\n".join((results / "cli.log").read_text(errors="replace").splitlines()[-20:]), flush=True)
+    shutil.rmtree(cache)
     return summary
 
 
@@ -176,5 +189,12 @@ def check(cases):
 
 if __name__ == "__main__":
     print(f"Host {os.uname().nodename} CPUs {len(os.sched_getaffinity(0))}", flush=True)
-    cases = [run("control-a", "graph")]
-    raise SystemExit(0 if check(cases) else 1)
+    cases = [run("control-a", "graph"), run("fixed", "graph,sycl-cache")]
+    expected = ("libonedal_dpc.so", "libonedal_parameters_dpc.so")
+    reuse = {
+        name: [r.get("timings", {}).get("dumps_by_library", {}).get(name, 0) for r in cases]
+        for name in expected
+    }
+    print("::notice::" + encode({"sycl_extractions_by_library_before_after": reuse}), flush=True)
+    matches = check(cases)
+    raise SystemExit(0 if matches and all(x == [2, 1] for x in reuse.values()) else 1)

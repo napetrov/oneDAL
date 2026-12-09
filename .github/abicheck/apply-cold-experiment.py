@@ -173,6 +173,20 @@ edit(api, '    deps = parses.manifest() if initial_key else None',
           unreadable_debug=unreadable_debug, files=len(deps.files) if deps else 0,
           trees=len(deps.trees) if deps else 0)''')
 edit(api, '    if not cache_dep_manifest.verify(deps):',
-     '''    event("publish_key", stable=bool(initial_key and initial_key == final_key),
-          deps_valid=cache_dep_manifest.verify(deps))
-    if not cache_dep_manifest.verify(deps):''')
+     '''    deps_valid = cache_dep_manifest.verify(deps)
+    event("publish_key", stable=bool(initial_key and initial_key == final_key),
+          deps_valid=deps_valid)
+    if not deps_valid:''')
+
+import subprocess
+
+subprocess.run(
+    ["git", "apply", str((here / "sycl-host-builtin.patch").resolve())],
+    cwd=root.parent,
+    check=True,
+)
+edit("extract/headers/clang/backend.py",
+     '    if frontend_context == "host":\n        kept.append("-fno-sycl")',
+     '''    from ...._cold_runtime import FEATURES
+    if frontend_context == "host" and "sycl-cache" in FEATURES:
+        kept.append("-fno-sycl")''')

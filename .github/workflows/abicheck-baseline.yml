@@ -1,4 +1,4 @@
-name: Diagnose SYCL snapshot misses and graph stacks
+name: Measure cold SYCL snapshot reuse and graph stacks on one runner
 on:
   workflow_dispatch:
 permissions:
@@ -44,7 +44,7 @@ jobs:
           python .github/abicheck/apply-cold-experiment.py checker
           python -m pip install -e ./checker
           python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
-      - name: Trace a cold comparison across both profiles
+      - name: Compare cold before and after on this runner
         run: python .github/abicheck/run-cold-experiment.py
       - uses: actions/upload-artifact@v7
         if: always()

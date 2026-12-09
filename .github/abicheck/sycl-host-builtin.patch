@@ -1,0 +1,45 @@
+diff --git a/abicheck/extract/headers/clang/backend.py b/abicheck/extract/headers/clang/backend.py
+index c7ee1b9a1..bcc25ffc5 100644
+--- a/abicheck/extract/headers/clang/backend.py
++++ b/abicheck/extract/headers/clang/backend.py
+@@ -136,13 +136,18 @@ _FORCED_INCLUDE_JOINED = ("-include", "-imacros", "--include=", "--imacros=")
+ 
+ 
+ def probe_option_tokens(
+-    gcc_options: str | None, gcc_option_tokens: tuple[str, ...]
++    gcc_options: str | None,
++    gcc_option_tokens: tuple[str, ...],
++    *,
++    frontend_context: str | None = None,
+ ) -> tuple[str, ...]:
+     """The parse's target and ABI options, for the C builtin-layout probe.
+ 
+     :func:`parse_option_tokens` minus the language-standard flags: those pick
+     a language, not an ABI, and the probe is C, so a ``-std=c++17`` the parse
+     was given must not reach it. ``-m32`` and the other target options stay.
++    DPC++ rejects ``-x c`` with SYCL enabled, even in host-only mode. The
++    executable probe measures host C layouts, so disable offloading for it.
+     """
+     kept: list[str] = []
+     drop_next = False
+@@ -158,6 +163,8 @@ def probe_option_tokens(
+         if token.startswith(_LANGUAGE_STANDARD_PREFIXES):
+             continue
+         kept.append(token)
++    if frontend_context == "host":
++        kept.append("-fno-sycl")
+     return tuple(kept)
+ 
+ 
+@@ -708,7 +715,10 @@ class ClangBackend:
+             # ``gcc_options`` string, then ``gcc_option_tokens``): a probe that
+             # drops ``-m32`` measures the host's builtins, not the parsed target's.
+             parser.builtin_abi = probe_builtin_abi(
+-                str(clang_bin), probe_option_tokens(r.gcc_options, r.gcc_option_tokens)
++                str(clang_bin),
++                probe_option_tokens(
++                    r.gcc_options, r.gcc_option_tokens, frontend_context=resolved_kind
++                ),
+             )
+             if parser.builtin_abi is None:
+                 cache_dep_manifest.note_uncacheable()

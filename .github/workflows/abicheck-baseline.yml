@@ -24,79 +24,61 @@ on:
         description: "oneDAL release tag to publish as the abicheck baseline"
         required: true
         default: "2026.0.0"
-  release:
-    types: [published]
 
 permissions:
-  contents: write   # gh release upload only
-
-env:
-  TAG: ${{ inputs.baseline_tag || github.event.release.tag_name }}
+  contents: read
+  actions: read
 
 jobs:
-  PublishBaseline:
-    # Forks may dispatch it to publish onto their own releases.
-    if: github.repository == 'uxlfoundation/oneDAL' || github.event_name == 'workflow_dispatch'
-    env:
-      ASSET: abicheck-baseline-linux-x86_64-icx-avx2-gen6.zip
+  Compare:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REFERENCE: ${{ inputs.baseline_tag }}
     steps:
-      # Capture provenance from the release checkout at the workspace root.
-      - name: Checkout oneDAL at the baseline tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
           persist-credentials: false
-      - name: Install DPC++
-        run: .ci/env/apt.sh dpcpp
-      - name: Install MKL
-        run: .ci/env/apt.sh mkl
-
-      # setvars.sh can select a newer runtime-only tree. Build with the tag's SDK pins.
-      - name: Build daal + oneapi_c + oneapi_dpc (avx2)
-        run: |
-          set -eo pipefail
-          source /opt/intel/oneapi/setvars.sh
-          for c in compiler:intel-oneapi-compiler-dpcpp-cpp mkl:intel-oneapi-mkl-devel tbb:intel-oneapi-tbb-devel; do
-            v=$(sed -n "s/.*${c#*:}=\([0-9]*\.[0-9]*\)\..*/\1/p" .ci/env/apt.sh | head -1)
-            source "/opt/intel/oneapi/${c%%:*}/${v:?no pin for $c}/env/vars.sh"
-          done
-          dirname "$(command -v icpx)" >> "$GITHUB_PATH"
-          for t in daal oneapi_c oneapi_dpc; do
-            .ci/scripts/build.sh --compiler icx --optimizations avx2 --target $t
-            rm -rf __work
-          done
-
-      - name: Checkout the ABI configuration
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.repository.default_branch }}
-          path: __abicheck_cfg
-          sparse-checkout: .github/abicheck
+          repository: uxlfoundation/oneDAL
+          ref: ${{ inputs.baseline_tag == 'main' && 'bf65e38d6b52288dea735520311729521f4e21b7' || '2026.0.0' }}
+          path: ref-source
           persist-credentials: false
-      - name: Capture the host and SYCL interfaces
+      - name: Install reference compiler
         run: |
-          set -eo pipefail
-          icpx --version
-          python3 -m venv "$RUNNER_TEMP/abi-env"
-          source "$RUNNER_TEMP/abi-env/bin/activate"
-          python -m pip install git+https://github.com/abicheck/abicheck.git@5225749d6f8e03c88a9b8712f754690b37b46d66
-          g++-13 --version
-          clang++-18 --version
+          ref-source/.ci/env/apt.sh dpcpp
+          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
+          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v4
+        with:
+          repository: abicheck/abicheck
+          ref: 5225749d6f8e03c88a9b8712f754690b37b46d66
+          path: checker
+          persist-credentials: false
+      - name: Build native GCC plugins
+        run: |
           sudo apt-get install -y gcc-13-plugin-dev
-          python -m abicheck.extract.headers.gcc.build --compiler g++-13
-          for profile in native-gcc native-clang; do
-            cfg="$RUNNER_TEMP/$profile.yml"
-            python __abicheck_cfg/.github/abicheck/client-config.py "$profile" > "$cfg"
-            abicheck dump __release_lnx/daal/latest --config "$cfg" --depth headers \
-              --label "$TAG" --bundle-facts-out "$profile.bundlefacts.zip"
-            python __abicheck_cfg/.github/abicheck/verify-baseline.py "$cfg" "$profile.bundlefacts.zip"
-          done
-          abicheck project pack-baselines "$ASSET" native-gcc.bundlefacts.zip native-clang.bundlefacts.zip
-      - name: Publish the immutable baseline and record its digest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          python3 -m venv "$RUNNER_TEMP/plugin"
+          "$RUNNER_TEMP/plugin/bin/pip" install ./checker
+          "$RUNNER_TEMP/plugin/bin/python" -m abicheck.extract.headers.gcc.build --compiler g++-13
+      - name: Download recorded inputs
         run: |
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "$ASSET"
-          sha256sum "$ASSET" >> "$GITHUB_STEP_SUMMARY"
+          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
+          gh release download 2026.0.0 -R napetrov/oneDAL -p '*gen6.zip' -D baseline
+          mv baseline/*gen6.zip release-baseline.zip
+      - name: Compare the candidate SDK
+        uses: ./checker/actions/compare-clients
+        with:
+          sdk: candidate/daal/latest
+          matrix: .github/abicheck/${{ inputs.baseline_tag }}-clients.yml
+          policy: .github/abicheck/policy.yaml
+          reports: reports
+          jobs: 2
+          new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: diagnostic-${{ inputs.baseline_tag }}-reports
+          path: reports/

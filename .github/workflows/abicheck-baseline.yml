@@ -33,6 +33,6 @@ jobs:
           summary = "\n".join(f"- {item}" for item in dict.fromkeys(metrics))
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
               output.write(summary + "\n")
-          for metric in dict.fromkeys(metrics):
-              print(f"::notice::{metric}")
+          payload = "\n".join(dict.fromkeys(metrics)).replace("%", "%25").replace("\n", "%0A")
+          print(f"::notice::{payload}")
           PY

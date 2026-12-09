@@ -185,6 +185,11 @@ subprocess.run(
     cwd=root.parent,
     check=True,
 )
+subprocess.run(
+    ["git", "apply", str((here / "sycl-host-depfile.patch").resolve())],
+    cwd=root.parent,
+    check=True,
+)
 edit(
     "extract/headers/clang/backend.py",
     '    builtin_abi = probe_builtin_abi(clang_bin, options)',

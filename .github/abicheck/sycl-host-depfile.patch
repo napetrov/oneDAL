@@ -1,0 +1,67 @@
+diff --git a/abicheck/extract/cache_dep_manifest.py b/abicheck/extract/cache_dep_manifest.py
+index ef03c53b8..a0ee45a12 100644
+--- a/abicheck/extract/cache_dep_manifest.py
++++ b/abicheck/extract/cache_dep_manifest.py
+@@ -333,7 +333,8 @@ class ParseDeps:
+     depfile, so the last run's list is the one read); :meth:`manifest` then
+     builds the entry's manifest -- or, when the frontend wrote no depfile
+     (*enabled* false, or an injected runner that ignores the flags), the
+-    full-content fallback over *search_dirs*.
++    full-content fallback over the project roots. With *require_depfile*, a
++    parse without a usable depfile cannot be cached.
+     """
+ 
+     def __init__(
+@@ -359,8 +360,11 @@ class ParseDeps:
+         *,
+         search_dirs: Iterable[str],
+         exclude: Callable[[str], bool],
++        require_depfile: bool = False,
+     ) -> DepManifest | None:
+         deps = read_depfile(self.depfile) if self.enabled else None
++        if require_depfile and not deps:
++            return None
+         if deps is None:
+             # A root that changed during the parse: unstable, store nothing.
+             if project_root_trees(self.project_roots) != self.witness:
+diff --git a/abicheck/extract/headers/ast_config.py b/abicheck/extract/headers/ast_config.py
+index f0543d6aa..1f9d1ca11 100644
+--- a/abicheck/extract/headers/ast_config.py
++++ b/abicheck/extract/headers/ast_config.py
+@@ -60,7 +60,8 @@ from .source_identifiers import identifier_tokens
+ #: an entry became valid only beside its dependency manifest
+ #: (`extract.cache_dep_manifest`): an older entry has no manifest.
+ #: Version 6 selects the host pass using the configured SYCL offload driver.
+-_CLANG_CACHE_SCHEMA_VERSION = 6
++#: Version 7 requires the host DPC++ depfile to cover system headers.
++_CLANG_CACHE_SCHEMA_VERSION = 7
+ 
+ #: Salts every castxml header-parse cache key. Bumped to 2 when castxml's
+ #: emulated compiler started receiving the run's standard/sysroot/target
+diff --git a/abicheck/extract/headers/clang/backend.py b/abicheck/extract/headers/clang/backend.py
+index b8486a701..be2c627ea 100644
+--- a/abicheck/extract/headers/clang/backend.py
++++ b/abicheck/extract/headers/clang/backend.py
+@@ -465,11 +465,10 @@ def clang_header_dump(
+     _write_agg(active_headers)
+ 
+     _ast_paths: list[Path] = []  # each attempt's AST, cleaned up in `finally` below
+-    # The files the parse reads, from clang's own depfile (ADR-062 D11). A
+-    # DPC++ multi-pass driver run is left without one: the full-content
+-    # fallback stands in.
++    # Direct host DPC++ uses the compiler's depfile, including system
++    # headers. A multi-pass run cannot certify its host inputs this way.
+     parse_deps = cache_dep_manifest.ParseDeps(
+-        enabled=not (dpcpp_multi_context or dpcpp_host_context or _probe_only),
++        enabled=not (dpcpp_multi_context or _probe_only),
+         project_roots=(*headers, *extra_includes, *extra_hash_dirs),
+     )
+ 
+@@ -558,6 +557,7 @@ def clang_header_dump(
+                     *compiler_search_dirs(clang_bin, cpp=cur_fcpp),
+                 ),
+                 exclude=lambda dep: dep == agg_name,
++                require_depfile=resolved_kind == "host",
+             )
+             if result.returncode == 0
+             else None

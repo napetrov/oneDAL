@@ -1,4 +1,4 @@
-name: Measure shared baseline storage and verify profile contents
+name: Measure lazy oneDAL baseline reads
 on:
   workflow_dispatch:
 permissions:
@@ -11,7 +11,7 @@ jobs:
       matrix:
         profile: [native-clang, castxml-gcc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,26 +19,51 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abicheck/abicheck
-          ref: fd6970d500f205e34c9098dff039c1b620acca4d
-          path: checker
+          ref: ee1d2a1bd49efcaee905560ecb22b24f87bbc405
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: abicheck/abicheck
+          ref: 4b8aaed344f76306c579cc389624890351c94b47
+          path: after
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Set up the known schema 72 inputs
+      - name: Prepare the published schema 72 artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          PROFILE: ${{ matrix.profile }}
         run: |
           gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
           gh run download 48231157451 -R napetrov/oneDAL -n oneDAL-schema72-shared-baseline -D baseline
-          mv baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip baseline/release-baseline.zip
           cd baseline
           sha256sum -c shared-release-baseline.zip.sha256
-          wc -c release-baseline.zip shared-release-baseline.zip
+          unzip -q abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip'
           cd ..
-          python -m pip install -e ./checker
-      - name: Measure and verify the selected profile
+          python -m pip install -e ./after
+          python -m abicheck project pack-baselines baseline/lazy.zip baseline/*.bundlefacts.zip
+          wc -c baseline/shared-release-baseline.zip baseline/lazy.zip
+      - name: Measure release baseline loading and verify graphs
         env:
           PROFILE: ${{ matrix.profile }}
-        run: python .github/abicheck/verify-packed-baseline.py "$PROFILE"
+        run: |
+          for trial in 1 2 3; do
+            PYTHONPATH=before python .github/abicheck/measure-lazy-baseline.py before "$PROFILE"
+            PYTHONPATH=after python .github/abicheck/measure-lazy-baseline.py after "$PROFILE"
+          done | tee timings.jsonl
+          python - <<'PY'
+          import json
+          import statistics
+          from collections import defaultdict
+          rows = defaultdict(list)
+          for line in open('timings.jsonl'):
+              row = json.loads(line)
+              rows[row['phase'], row['mode']].append(row)
+          before, after = [rows['forced_graphs', x] for x in ('before', 'after')]
+          assert len(before) == len(after) == 3
+          assert all(x['graphs'] == before[0]['graphs'] for x in before + after)
+          for key, values in sorted(rows.items()):
+              print(*key, {k: statistics.median(row[k] for row in values) for k in
+                           ('seconds', 'peak_rss_kib', 'blob_reads', 'compressed_bytes_read')})
+          PY

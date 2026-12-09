@@ -1,4 +1,4 @@
-name: Measure the dependency graph projection
+name: Measure compact public-to-internal dependency proofs
 on:
   workflow_dispatch:
 permissions:
@@ -28,9 +28,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Measure the graph slice on schema 72 release snapshots
+      - name: Measure proof size and finding parity on schema 72
         run: |
           gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
           unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip' -d profiles
           python -m pip install -e ./checker
-          python .github/abicheck/count-graph-slice.py
+          python -m abicheck project pack-baselines baseline/lazy.zip profiles/*.bundlefacts.zip
+          python .github/abicheck/measure-compact-dependency-proofs.py

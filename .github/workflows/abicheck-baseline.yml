@@ -56,11 +56,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abicheck/abicheck
-          ref: 32d4e497504f8bc395d08e70d9d71b89bc1b4c27
+          ref: 3fab10aa4bed99b267dfeaecbded320eed115641
           path: checker
           persist-credentials: false
-      - name: Apply abicheck changes from 98cf97c70
-        run: git -C checker apply "$PWD/.github/abicheck/temporary-diagnostic.patch"
+      - name: Instrument comparison and install the sampling profiler
+        run: |
+          python3 -m venv "$RUNNER_TEMP/profile-tools"
+          "$RUNNER_TEMP/profile-tools/bin/pip" install py-spy==0.4.1
+          echo "$RUNNER_TEMP/profile-tools/bin" >> "$GITHUB_PATH"
+          sed -i 's@^        "\$python" -I -m abicheck compare-clients@        py-spy record --rate 20 --subprocesses --format raw --output "$RUNNER_TEMP/onedal-profile.folded" -- "$python" -I -m abicheck compare-clients@' checker/actions/compare-clients/action.yml
+          grep -F 'py-spy record' checker/actions/compare-clients/action.yml
       - name: Download recorded inputs
         run: |
           gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
@@ -79,6 +84,11 @@ jobs:
           reports: reports
           jobs: 2
           new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
+      - name: Summarize sampled Python stacks
+        if: always()
+        run: |
+          python3 .github/abicheck/summarize-samples.py "$RUNNER_TEMP/onedal-profile.folded"
+          cp "$RUNNER_TEMP/onedal-profile.folded" reports/
       - uses: actions/upload-artifact@v7
         if: always()
         with:

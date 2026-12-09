@@ -1,17 +1,20 @@
-name: Probe oneDAL schema 72 graph presence metadata
+name: Benchmark oneDAL compare-clients and isolated optimizations
 on:
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
-  storage:
+  isolated:
     strategy:
       fail-fast: false
       matrix:
         profile: [native-clang, castxml-gcc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,22 +23,97 @@ jobs:
         with:
           repository: abicheck/abicheck
           ref: 90010b4b03ae80f0159e547bacd751ca0b9bdfd2
-          path: after
+          path: checker
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
-      - name: Prepare the published schema 72 artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Prepare schema 72 baseline and isolated probes
         run: |
           gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
-          cd baseline
-          unzip -q abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip'
-          cd ..
-          python -m pip install -e ./after
-          python -m abicheck project pack-baselines baseline/lazy.zip baseline/*.bundlefacts.zip
-      - name: Compare full graph access with graph presence metadata
-        env:
-          PROFILE: ${{ matrix.profile }}
-        run: python .github/abicheck/probe-graph-demand.py
+          unzip -j baseline/abicheck-baseline-linux-x86-64-icx-avx2-gen5.zip '*.zip' -d profiles || unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip' -d profiles
+          python .github/abicheck/apply-performance-experiments.py checker
+          python -m pip install -e ./checker
+          python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
+          cp .github/abicheck/performance-phases.py .github/abicheck/performance_phases.py
+      - name: Isolate load and comparison costs
+        run: |
+          for which in base graph closure namespace combined; do
+            features=$which
+            if [ "$which" = combined ]; then features=graph,closure,namespace; fi
+            ABIX="$features" ABIX_TRACE="$PWD/$which.jsonl"               python .github/abicheck/performance-isolated.py "$PROFILE" "$which" "$which.jsonl" > "$which.out"
+          done
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          modes = ('base','graph','closure','namespace','combined')
+          results = [json.loads(Path(mode + '.out').read_text()) for mode in modes]
+          checks = [({r['library']:r['sha'] for r in x['compare']},x['snapshots']) for x in results]
+          for x, check in zip(results, checks):
+              x['parity'] = check == checks[0]
+              x.pop('snapshots')
+              for row in x['compare']:
+                  row.pop('sha')
+              print('::notice::' + json.dumps(x,separators=(',',':')))
+          assert all(x['parity'] for x in results), 'ABI results or decoded snapshots differ'
+          PY
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, combined]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VARIANT: ${{ matrix.variant }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: uxlfoundation/oneDAL
+          ref: '2026.0.0'
+          path: ref-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: abicheck/abicheck
+          ref: 90010b4b03ae80f0159e547bacd751ca0b9bdfd2
+          path: checker
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Install oneDAL reference compiler
+        run: |
+          ref-source/.ci/env/apt.sh dpcpp
+          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
+          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
+      - name: Prepare SDK from oneDAL PR 3693 and schema 72 baseline
+        run: |
+          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
+          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
+          unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip' -d profiles
+          python .github/abicheck/apply-performance-experiments.py checker
+          python -m pip install -e ./checker
+          python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
+      - name: Run complete compare-clients with a cold and a warm cache
+        run: |
+          export XDG_CACHE_HOME="$RUNNER_TEMP/cache-$VARIANT"
+          export ABIX=""
+          if [ "$VARIANT" = combined ]; then export ABIX=graph,closure,namespace; fi
+          for temperature in cold warm; do
+            mkdir -p "reports/$temperature"
+            export ABIX_TRACE="$PWD/$temperature.jsonl"
+            set +e
+            /usr/bin/time -f '%e' -o "$temperature.time" \
+              python -I -m abicheck compare-clients candidate/daal/latest .github/abicheck/release-clients.yml \
+                --reports "reports/$temperature" --jobs 2 --policy .github/abicheck/policy.yaml \
+                --new-label 5e6927424baf959f4c5e674c30f3aa4d720b5357
+            code=$?
+            set -e
+            python .github/abicheck/performance-phases.py "$VARIANT-$temperature" "$ABIX_TRACE" \
+              "reports/$temperature" "$(cat "$temperature.time")" "$code"
+          done

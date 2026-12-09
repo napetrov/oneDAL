@@ -375,7 +375,7 @@ index a999fe531..c639ec4f3 100644
              payload = legacy_section_from_dto(dto)
              # A section whose *object* hashes and decodes fine can still
 diff --git a/abicheck/storage/json_budget.py b/abicheck/storage/json_budget.py
-index 0cd118c86..aa28db447 100644
+index 0cd118c86..c432eb27a 100644
 --- a/abicheck/storage/json_budget.py
 +++ b/abicheck/storage/json_budget.py
 @@ -78,6 +78,7 @@ _CONTAINER_TOKEN_RE = re.compile(
@@ -386,7 +386,17 @@ index 0cd118c86..aa28db447 100644
  _WORD_CHARS = b"0123456789.eE+-truefalsn"
  #: Keeps the bytes a number or literal can contain; every other byte
  #: becomes a space, so ``split()`` yields the candidate tokens.
-@@ -153,12 +154,31 @@ def check_json_container_budget(
+@@ -87,6 +88,9 @@ _NON_BRACKET_BYTES = bytes(b for b in range(256) if b not in b"{}[]")
+ #: is the nesting depth after each bracket.
+ #: Bytes of *raw* :func:`_within_budget` examines at a time.
+ _FAST_PATH_CHUNK = 1 << 22
++#: Dense escapes are cheaper in the C regex token scanner than in the
++#: per-escape masking loop, especially for a single large quoted string.
++_FAST_PATH_BACKSLASH_LIMIT = 4096
+ _DEPTH_STEP = bytes.maketrans(b"{[}]", b"\x02\x02\x00\x00")
+ 
+ _OPEN_TOKENS = (b"{", b"[")
+@@ -153,12 +157,33 @@ def check_json_container_budget(
      _check_token_by_token(raw, max_container_nodes)
  
  
@@ -396,6 +406,8 @@ index 0cd118c86..aa28db447 100644
 +    The token scanner treats any backslash pair inside a string as part of
 +    that string. An escape outside a string needs the original scanner.
 +    """
++    if chunk.count(b"\\") > _FAST_PATH_BACKSLASH_LIMIT:
++        return None
 +    masked = bytearray(chunk)
 +    inside = False
 +    previous = 0
@@ -420,7 +432,7 @@ index 0cd118c86..aa28db447 100644
      between strings is split into words on every byte a number or literal
      cannot contain; each distinct word must be exactly one number or
      literal, which is then one token of :data:`_CONTAINER_TOKEN_RE`'s scan.
-@@ -175,25 +195,28 @@ def _within_budget(raw: bytes, max_container_nodes: int) -> bool:
+@@ -175,25 +200,28 @@ def _within_budget(raw: bytes, max_container_nodes: int) -> bool:
      pos = 0
      size = len(raw)
      # Chunked so the work and memory before a budget is known exceeded stay

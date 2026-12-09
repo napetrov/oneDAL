@@ -25,21 +25,22 @@ index ef03c53b8..a0ee45a12 100644
              # A root that changed during the parse: unstable, store nothing.
              if project_root_trees(self.project_roots) != self.witness:
 diff --git a/abicheck/extract/headers/ast_config.py b/abicheck/extract/headers/ast_config.py
-index f0543d6aa..1f9d1ca11 100644
+index f0543d6aa..3cda4b2ea 100644
 --- a/abicheck/extract/headers/ast_config.py
 +++ b/abicheck/extract/headers/ast_config.py
-@@ -60,7 +60,8 @@ from .source_identifiers import identifier_tokens
+@@ -60,7 +60,9 @@ from .source_identifiers import identifier_tokens
  #: an entry became valid only beside its dependency manifest
  #: (`extract.cache_dep_manifest`): an older entry has no manifest.
  #: Version 6 selects the host pass using the configured SYCL offload driver.
 -_CLANG_CACHE_SCHEMA_VERSION = 6
 +#: Version 7 requires the host DPC++ depfile to cover system headers.
-+_CLANG_CACHE_SCHEMA_VERSION = 7
++#: Version 8 collects system headers even with a forwarded -MMD option.
++_CLANG_CACHE_SCHEMA_VERSION = 8
  
  #: Salts every castxml header-parse cache key. Bumped to 2 when castxml's
  #: emulated compiler started receiving the run's standard/sysroot/target
 diff --git a/abicheck/extract/headers/clang/backend.py b/abicheck/extract/headers/clang/backend.py
-index b8486a701..be2c627ea 100644
+index b8486a701..0c51e483b 100644
 --- a/abicheck/extract/headers/clang/backend.py
 +++ b/abicheck/extract/headers/clang/backend.py
 @@ -465,11 +465,10 @@ def clang_header_dump(
@@ -57,7 +58,21 @@ index b8486a701..be2c627ea 100644
          project_roots=(*headers, *extra_includes, *extra_hash_dirs),
      )
  
-@@ -558,6 +557,7 @@ def clang_header_dump(
+@@ -477,7 +476,12 @@ def clang_header_dump(
+         fcpp: bool, fcpp20: bool, sysinc: tuple[str, ...]
+     ) -> subprocess.CompletedProcess[str]:
+         cmd = _command(module_input or agg_path, fcpp, fcpp20, sysinc)
+-        cmd[-1:-1] = parse_deps.args()  # the aggregate header stays last
++        dep_args = parse_deps.args()
++        if dpcpp_host_context and dep_args:
++            # The driver prefers a forwarded -MMD over -MD. Require system
++            # dependencies explicitly in the frontend's dependency output.
++            dep_args += ["-Xclang", "-sys-header-deps"]
++        cmd[-1:-1] = dep_args  # the aggregate header stays last
+         if _probe_only and "-ast-dump=json" in cmd:  # and its `-Xclang`
+             i = cmd.index("-ast-dump=json")
+             del cmd[i - 1 : i + 1]
+@@ -558,6 +562,7 @@ def clang_header_dump(
                      *compiler_search_dirs(clang_bin, cpp=cur_fcpp),
                  ),
                  exclude=lambda dep: dep == agg_name,

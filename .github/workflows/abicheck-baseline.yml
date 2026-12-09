@@ -1,38 +1,41 @@
-name: Summarize the schema 72 lazy-read benchmark
+name: Profile oneDAL schema 72 lazy baseline
 on:
   workflow_dispatch:
 permissions:
-  actions: read
   contents: read
+  actions: read
 jobs:
-  summarize:
+  storage:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [native-clang, castxml-gcc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
-      - name: Publish the completed benchmark metrics
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: abicheck/abicheck
+          ref: 23d4ff2e4c740ff0171c0033a796a20eb3eaa4b9
+          path: after
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Prepare the published schema 72 artifacts
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run watch 48240455702 -R napetrov/oneDAL --interval 10 --exit-status
-          gh run view 48240455702 -R napetrov/oneDAL --log > benchmark.log
-          python - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          data = Path("benchmark.log").read_text()
-          metrics = []
-          for line in data.splitlines():
-              profile = re.search(r"storage \((native-clang|castxml-gcc)\)", line)
-              stat = re.search(r"(forced_graphs|load) (before|after) (\{'seconds': .*\})", line)
-              size = re.search(r"(\d+) baseline/(shared-release-baseline|lazy)\.zip$", line)
-              if profile and (stat or size):
-                  metrics.append(f"{profile[1]} " + (stat or size)[0])
-          if len(metrics) < 8:
-              raise RuntimeError(f"Missing medians: {metrics}")
-          summary = "\n".join(f"- {item}" for item in dict.fromkeys(metrics))
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
-              output.write(summary + "\n")
-          payload = "\n".join(dict.fromkeys(metrics)).replace("%", "%25").replace("\n", "%0A")
-          print(f"::notice::{payload}")
-          PY
+          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
+          cd baseline
+          unzip -q abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip'
+          cd ..
+          python -m pip install -e ./after
+          python -m abicheck project pack-baselines baseline/lazy.zip baseline/*.bundlefacts.zip
+      - name: Profile load and comparison using release snapshots
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: python .github/abicheck/profile-lazy-baseline.py

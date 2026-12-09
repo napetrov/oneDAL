@@ -8,14 +8,12 @@ from statistics import median
 from abicheck.buildsource import cross_source_checks as checks
 from abicheck.checker import compare
 from abicheck.serialization import load_bundle_facts
-from abicheck.workflows import cross_source_hygiene as hygiene
 
 profile = os.environ["PROFILE"]
 os.environ["ABICHECK_CLIENT_BASELINE_PROFILE"] = profile + ".bundlefacts.zip"
 facts = load_bundle_facts(Path("baseline/lazy.zip"), max_json_object_nodes=25_000_000)
 original_check = checks._check_private_header_leak
 original_resolve = checks.resolve_l5_source_graph
-original_one_side = hygiene._run_one_side
 calls = {"base": 0, "probe": 0}
 mode = "base"
 in_private_leak = False
@@ -59,7 +57,7 @@ for name in ("libonedal_dpc.so", "libonedal_parameters_dpc.so"):
         started = time.perf_counter()
         result = compare(old, new)
         timings[mode].append(time.perf_counter() - started)
-        payload = (result.verdict, result.changes, result.assurance)
+        payload = (result.verdict, result.changes, result.analysis_assurance)
         if reference is None:
             reference = payload
         else:

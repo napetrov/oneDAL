@@ -1,109 +1,58 @@
-#===============================================================================
-# Copyright contributors to the oneDAL project
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
-#===============================================================================
-
-# Compare the recorded SDK with the release and main baselines.
-name: Publish Abicheck Baseline
-
+name: Profile oneDAL schema 72 storage
 on:
   workflow_dispatch:
-    inputs:
-      baseline_tag:
-        description: "Recorded reference for the SDK comparison"
-        type: choice
-        options: ["release", "main"]
-        required: true
-        default: "release"
-
 permissions:
   contents: read
   actions: read
-
 jobs:
-  Compare:
+  profile:
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [native-clang, castxml-gcc]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      GH_TOKEN: ${{ github.token }}
-      REFERENCE: ${{ inputs.baseline_tag }}
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          repository: uxlfoundation/oneDAL
-          ref: ${{ inputs.baseline_tag == 'main' && 'bf65e38d6b52288dea735520311729521f4e21b7' || '2026.0.0' }}
-          path: ref-source
-          persist-credentials: false
-      - name: Install reference compiler
-        run: |
-          ref-source/.ci/env/apt.sh dpcpp
-          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
-          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
-      - uses: actions/checkout@v4
-        with:
           repository: abicheck/abicheck
           ref: da9a6c7bf67e83cb2082412eba66f27eaec854de
           path: checker
           persist-credentials: false
-      - name: Download recorded inputs
-        run: |
-          mkdir -p reports
-          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
-          if [[ "$REFERENCE" == main ]]; then
-            gh run download 48120962090 -R napetrov/oneDAL -n main-baseline-schema72 -D .
-          else
-            gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D .
-            mv abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip release-baseline.zip
-          fi
-      - name: Compare the candidate SDK before
-        env:
-          XDG_CACHE_HOME: ${{ runner.temp }}/abicheck-before
-          ABICHECK_MEMORY_TRACE: ${{ github.workspace }}/reports/timeline-before.jsonl
-        uses: ./checker/actions/compare-clients
+      - uses: actions/setup-python@v5
         with:
-          sdk: candidate/daal/latest
-          matrix: .github/abicheck/${{ inputs.baseline_tag }}-clients.yml
-          policy: .github/abicheck/policy.yaml
-          reports: reports/before
-          jobs: 2
-          new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
+          python-version: '3.14'
+      - name: Set up baseline and dependencies
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
+          unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip "*/$PROFILE.bundlefacts.zip" -d baseline ||
+            unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip "$PROFILE.bundlefacts.zip" -d baseline
+          python -m pip install -e ./checker
+      - name: Measure the unmodified checker
+        run: PYTHONPATH="$PWD/checker" python .github/abicheck/profile-baseline-read.py baseline/${{ matrix.profile }}.bundlefacts.zip | tee before.jsonl
       - name: Apply the performance changes
         run: git -C checker apply "$PWD/.github/abicheck/temporary-diagnostic.patch"
-      - name: Compare the candidate SDK after
-        env:
-          XDG_CACHE_HOME: ${{ runner.temp }}/abicheck-after
-          ABICHECK_MEMORY_TRACE: ${{ github.workspace }}/reports/timeline-after.jsonl
-        uses: ./checker/actions/compare-clients
-        with:
-          sdk: candidate/daal/latest
-          matrix: .github/abicheck/${{ inputs.baseline_tag }}-clients.yml
-          policy: .github/abicheck/policy.yaml
-          reports: reports/after
-          jobs: 2
-          new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
-      - name: Compare reports
-        run: python3 .github/abicheck/check-benchmark-reports.py reports
-      - name: Measure reference archive layout
+      - name: Measure the optimized checker
+        run: PYTHONPATH="$PWD/checker" python .github/abicheck/profile-baseline-read.py baseline/${{ matrix.profile }}.bundlefacts.zip | tee after.jsonl
+      - name: Verify graph and member identity
         run: |
-          python3 -m venv "$RUNNER_TEMP/baseline-inspect"
-          "$RUNNER_TEMP/baseline-inspect/bin/pip" install zstandard
-          "$RUNNER_TEMP/baseline-inspect/bin/python" .github/abicheck/measure-baseline-layout.py "${REFERENCE}-baseline.zip" | tee reports/baseline-layout.json
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: benchmark-${{ inputs.baseline_tag }}-reports
-          path: reports/
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          left, right = (
+              [json.loads(line) for line in Path(f"{mode}.jsonl").read_text().splitlines()]
+              for mode in ("before", "after")
+          )
+          for rows in (left, right):
+              for row in rows:
+                  row.pop("seconds")
+                  row.pop("peak_rss_kib")
+          assert left == right, (left, right)
+          print("All six libraries and both graph identities match")
+          PY

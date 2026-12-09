@@ -1,78 +1,21 @@
-name: Verify cold SDK comparison reports field by field
+name: Compare exact SDK reports and graph decode stacks
 on:
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
-  sdk:
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [base, combined]
+  compare:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 8
     env:
       GH_TOKEN: ${{ github.token }}
-      VARIANT: ${{ matrix.variant }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: uxlfoundation/oneDAL
-          ref: '2026.0.0'
-          path: ref-source
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: abicheck/abicheck
-          ref: 90010b4b03ae80f0159e547bacd751ca0b9bdfd2
-          path: checker
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
-      - name: Install oneDAL reference compiler
+      - name: Compare the same SDK with and without the experimental paths
         run: |
-          printf 'Acquire::Retries "2";\nAcquire::https::Timeout "35";\nAcquire::http::Timeout "35";\n' |
-            sudo tee /etc/apt/apt.conf.d/90-abicheck-benchmark >/dev/null
-          timeout 10m ref-source/.ci/env/apt.sh dpcpp
-          version=$(sed -n 's/.*intel-oneapi-compiler-dpcpp-cpp=\([0-9]*\.[0-9]*\)\..*/\1/p' ref-source/.ci/env/apt.sh | head -1)
-          echo "/opt/intel/oneapi/compiler/$version/bin" >> "$GITHUB_PATH"
-      - name: Prepare SDK from oneDAL PR 3693 and schema 72 baseline
-        run: |
-          gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
-          gh run download 48120691398 -R napetrov/oneDAL -n baseline-schema72 -D baseline
-          unzip -j baseline/abicheck-baseline-linux-x86_64-icx-avx2-gen5.zip '*.zip' -d profiles
-          python .github/abicheck/apply-performance-experiments.py checker
-          python -m pip install -e ./checker
-          python -m abicheck project pack-baselines release-baseline.zip profiles/*.bundlefacts.zip
-      - name: Compare the SDK and save detailed report fingerprints
-        run: |
-          export XDG_CACHE_HOME="$RUNNER_TEMP/cache-$VARIANT"
-          export ABICHECK_TEMPORARY_SNAPSHOT_DIR="$RUNNER_TEMP/persisted-snapshots"
-          mkdir -p "$ABICHECK_TEMPORARY_SNAPSHOT_DIR"
-          export ABIX=""
-          if [ "$VARIANT" = combined ]; then export ABIX=graph,closure,namespace; fi
-          for temperature in cold; do
-            mkdir -p "reports/$temperature"
-            export ABIX_TRACE="$PWD/$temperature.jsonl"
-            set +e
-            /usr/bin/time -f '%e' -o "$temperature.time" \
-              python -I -m abicheck compare-clients candidate/daal/latest .github/abicheck/release-clients.yml \
-                --reports "reports/$temperature" --jobs 2 --policy .github/abicheck/policy.yaml \
-                --new-label 5e6927424baf959f4c5e674c30f3aa4d720b5357
-            code=$?
-            set -e
-            python .github/abicheck/performance-phases.py "$VARIANT-$temperature" "$ABIX_TRACE" \
-              "reports/$temperature" "$(cat "$temperature.time")" "$code"
-          done
-          python .github/abicheck/performance-parity.py "$VARIANT" reports/cold
-      - uses: actions/upload-artifact@v7
-        with:
-          name: detailed-sdk-reports-${{ matrix.variant }}
-          path: |
-            reports/cold/*.json
-            cold.jsonl
+          gh run download 48249618245 -R napetrov/oneDAL -n detailed-sdk-reports-base -D base
+          gh run download 48249618245 -R napetrov/oneDAL -n detailed-sdk-reports-combined -D combined
+          python .github/abicheck/compare-reports.py base combined

@@ -56,11 +56,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: abicheck/abicheck
-          ref: 59b276e9c36d40f5a81a657792ce3f9e682864e4
+          ref: da9a6c7bf67e83cb2082412eba66f27eaec854de
           path: checker
           persist-credentials: false
       - name: Download recorded inputs
         run: |
+          mkdir -p reports
           gh run download 47444218730 -R uxlfoundation/oneDAL -n __release_lnx -D candidate
           if [[ "$REFERENCE" == main ]]; then
             gh run download 48120962090 -R napetrov/oneDAL -n main-baseline-schema72 -D .
@@ -71,6 +72,7 @@ jobs:
       - name: Compare the candidate SDK before
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/abicheck-before
+          ABICHECK_MEMORY_TRACE: ${{ github.workspace }}/reports/timeline-before.jsonl
         uses: ./checker/actions/compare-clients
         with:
           sdk: candidate/daal/latest
@@ -84,6 +86,7 @@ jobs:
       - name: Compare the candidate SDK after
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/abicheck-after
+          ABICHECK_MEMORY_TRACE: ${{ github.workspace }}/reports/timeline-after.jsonl
         uses: ./checker/actions/compare-clients
         with:
           sdk: candidate/daal/latest
@@ -94,6 +97,11 @@ jobs:
           new-label: 75711c0a5c8cd32e669d6a7b0db91da34ef6d095
       - name: Compare reports
         run: python3 .github/abicheck/check-benchmark-reports.py reports
+      - name: Measure reference archive layout
+        run: |
+          python3 -m venv "$RUNNER_TEMP/baseline-inspect"
+          "$RUNNER_TEMP/baseline-inspect/bin/pip" install zstandard
+          "$RUNNER_TEMP/baseline-inspect/bin/python" .github/abicheck/measure-baseline-layout.py "${REFERENCE}-baseline.zip" | tee reports/baseline-layout.json
       - uses: actions/upload-artifact@v7
         if: always()
         with:

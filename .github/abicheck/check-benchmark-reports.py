@@ -3,34 +3,43 @@ import json
 import sys
 from pathlib import Path
 
-def normalized(value):
-    if isinstance(value, dict):
-        return {
-            k: normalized(v) for k, v in value.items()
-            if k not in {
-                'created_at', 'elapsed_seconds', 'started_at', 'completed_at',
-                'duration_seconds', 'log', 'performance', 'profile_timing',
-                'cache_telemetry', 'cache', 'source_path',
+def summary(doc):
+    return {
+        'verdict': doc['verdict'],
+        'exit': doc.get('exit'),
+        'libraries': [
+            {
+                k: lib[k] for k in (
+                    'library','verdict','findings','findings_total_count',
+                    'findings_truncated','findings_truncated_kinds','change_inventory',
+                ) if k in lib
             }
-        }
-    if isinstance(value, list):
-        return [normalized(v) for v in value]
-    return value
+            for lib in doc['libraries']
+        ],
+        'change_inventory': doc.get('change_inventory'),
+        'dependency_changes': doc.get('dependency_changes'),
+    }
 
 root = Path(sys.argv[1])
-for path in sorted((root / 'before').glob('*.json')):
-    docs = [json.loads((root / mode / path.name).read_text()) for mode in ('before', 'after')]
-    for i, doc in enumerate(docs):
-        print(path.name, ['before','after'][i], doc.get('verdict'), sorted(doc))
-        for lib in doc.get('libraries', []):
-            print(' ',lib.get('library'),lib.get('verdict'),len(lib.get('changes', [])))
-    def outcomes(doc):
-        return [
-            (lib.get('library'), lib.get('verdict'), normalized(lib.get('changes', [])))
-            for lib in doc.get('libraries', [])
-        ]
-    outputs = list(map(outcomes,docs))
-    print(path.name, 'library verdicts and findings identical:', outputs[0] == outputs[1])
-    for out in outputs:
-        print('  sha256', hashlib.sha256(json.dumps(out,sort_keys=True).encode()).hexdigest())
-    assert outputs[0] and outputs[0] == outputs[1]
+profiles = sorted(p.name for p in (root/'before').glob('*.json'))
+assert len(profiles)==2, profiles
+for profile in profiles:
+    before, after = [summary(json.loads((root / mode / profile).read_text()))
+                     for mode in ('before','after')]
+    print(profile, 'verdict', before['verdict'], after['verdict'])
+    for mode, doc in (('before',before), ('after',after)):
+        print(mode, [(m['library'],m['verdict'],m.get('findings_total_count'),len(m.get('findings', []))) for m in doc['libraries']])
+        print('sha256', hashlib.sha256(json.dumps(doc,sort_keys=True).encode()).hexdigest())
+    assert len(before['libraries']) == len(after['libraries']) == 6
+    if before != after:
+        for lhs,rhs in zip(before['libraries'],after['libraries'],strict=True):
+            for k in lhs.keys()|rhs.keys():
+                if lhs.get(k)!=rhs.get(k):
+                    print('difference',lhs['library'],k)
+                    if k=='findings':
+                        for o,n in zip(lhs.get(k,[]),rhs.get(k,[])):
+                            if o!=n:
+                                print('first findings difference', str(o)[:900],str(n)[:900])
+                                break
+            print('top-level differences',[k for k in before if before[k]!=after[k]])
+        raise AssertionError(f'{profile}: persisted ABI results differ')

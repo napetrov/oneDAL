@@ -185,8 +185,14 @@ subprocess.run(
     cwd=root.parent,
     check=True,
 )
-edit("extract/headers/clang/backend.py",
-     '    if frontend_context == "host":\n        kept.append("-fno-sycl")',
-     '''    from ...._cold_runtime import FEATURES
-    if frontend_context == "host" and "sycl-cache" in FEATURES:
-        kept.append("-fno-sycl")''')
+edit(
+    "extract/headers/clang/backend.py",
+    '    builtin_abi = probe_builtin_abi(clang_bin, options)',
+    """    from ...._cold_runtime import FEATURES
+    builtin_abi = probe_builtin_abi(clang_bin, options)""",
+)
+edit(
+    "extract/headers/clang/backend.py",
+    'frontend_context == "host" and dpcpp_rejects_c_probe(clang_bin, options)',
+    '"sycl-cache" in FEATURES and frontend_context == "host" and dpcpp_rejects_c_probe(clang_bin, options)',
+)

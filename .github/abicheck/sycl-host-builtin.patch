@@ -1,45 +1,104 @@
+diff --git a/abicheck/extract/builtin_abi.py b/abicheck/extract/builtin_abi.py
+index 75f33b374..2dfab278d 100644
+--- a/abicheck/extract/builtin_abi.py
++++ b/abicheck/extract/builtin_abi.py
+@@ -48,6 +48,7 @@ __all__ = [
+     "BUILTIN_ENCODING",
+     "BuiltinAbi",
+     "builtin_type_fact",
++    "dpcpp_rejects_c_probe",
+     "plain_char_is_unsigned",
+     "probe_builtin_abi",
+ ]
+@@ -182,6 +183,29 @@ def _compiler_witness(cc_bin: str, option_tokens: tuple[str, ...]) -> object:
+     return path_witness(cc_bin)
+
+
++@memoized(witness=_compiler_witness)
++def _plain_char_probe(
++    cc_bin: str, option_tokens: tuple[str, ...]
++) -> tuple[bool | None, bool]:
++    proc = _run([cc_bin, *option_tokens, "-dM", "-E", "-x", "c", os.devnull])
++    if proc is None:
++        return None, False
++    if proc.returncode != 0:
++        return None, any(
++            line.endswith(
++                "error: '-x c' must not be used in conjunction with '-fsycl', "
++                "which expects C++ source"
++            )
++            for line in proc.stderr.splitlines()
++        )
++    return "#define __CHAR_UNSIGNED__" in proc.stdout, False
++
++
++def dpcpp_rejects_c_probe(cc_bin: str, option_tokens: tuple[str, ...]) -> bool:
++    """Whether this toolchain rejected C mode specifically because it enables SYCL."""
++    return _plain_char_probe(cc_bin, option_tokens)[1]
++
++
+ @memoized(witness=_compiler_witness)
+ def plain_char_is_unsigned(cc_bin: str, option_tokens: tuple[str, ...]) -> bool | None:
+     """Whether a plain ``char`` is unsigned under *cc_bin* with *option_tokens*.
+@@ -190,10 +214,7 @@ def plain_char_is_unsigned(cc_bin: str, option_tokens: tuple[str, ...]) -> bool
+     Clang exactly when plain ``char`` is unsigned. ``None`` when the compiler
+     does not run.
+     """
+-    proc = _run([cc_bin, *option_tokens, "-dM", "-E", "-x", "c", os.devnull])
+-    if proc is None or proc.returncode != 0:
+-        return None
+-    return "#define __CHAR_UNSIGNED__" in proc.stdout
++    return _plain_char_probe(cc_bin, option_tokens)[0]
+
+
+ @memoized(witness=_compiler_witness)
 diff --git a/abicheck/extract/headers/clang/backend.py b/abicheck/extract/headers/clang/backend.py
-index c7ee1b9a1..bcc25ffc5 100644
+index c7ee1b9a1..b8486a701 100644
 --- a/abicheck/extract/headers/clang/backend.py
 +++ b/abicheck/extract/headers/clang/backend.py
-@@ -136,13 +136,18 @@ _FORCED_INCLUDE_JOINED = ("-include", "-imacros", "--include=", "--imacros=")
- 
- 
- def probe_option_tokens(
--    gcc_options: str | None, gcc_option_tokens: tuple[str, ...]
-+    gcc_options: str | None,
-+    gcc_option_tokens: tuple[str, ...],
-+    *,
-+    frontend_context: str | None = None,
- ) -> tuple[str, ...]:
-     """The parse's target and ABI options, for the C builtin-layout probe.
- 
-     :func:`parse_option_tokens` minus the language-standard flags: those pick
-     a language, not an ABI, and the probe is C, so a ``-std=c++17`` the parse
-     was given must not reach it. ``-m32`` and the other target options stay.
-+    DPC++ rejects ``-x c`` with SYCL enabled, even in host-only mode. The
-+    executable probe measures host C layouts, so disable offloading for it.
-     """
-     kept: list[str] = []
-     drop_next = False
-@@ -158,6 +163,8 @@ def probe_option_tokens(
-         if token.startswith(_LANGUAGE_STANDARD_PREFIXES):
-             continue
-         kept.append(token)
-+    if frontend_context == "host":
-+        kept.append("-fno-sycl")
+@@ -58,7 +58,7 @@ from ....storage.header_ast_cache import (
+     store_cached_ast,
+ )
+ from ... import cache_dep_manifest
+-from ...builtin_abi import probe_builtin_abi
++from ...builtin_abi import BuiltinAbi, dpcpp_rejects_c_probe, probe_builtin_abi
+ from ...cache_input_digest import compiler_search_dirs
+ from ...compiler_driver import (
+     clang_bin_is_explicitly_configured as _clang_bin_is_explicitly_configured,
+@@ -161,6 +161,20 @@ def probe_option_tokens(
      return tuple(kept)
- 
- 
-@@ -708,7 +715,10 @@ class ClangBackend:
+
+
++def _builtin_abi_for_context(
++    clang_bin: str, options: tuple[str, ...], frontend_context: str | None
++) -> BuiltinAbi | None:
++    builtin_abi = probe_builtin_abi(clang_bin, options)
++    # The C probe cannot establish evidence in this DPC++ mode. Keep the
++    # evidence absent, but do not treat the driver's explicit refusal as a
++    # transient failure. The AST still has its own dependency manifest.
++    if builtin_abi is None and not (
++        frontend_context == "host" and dpcpp_rejects_c_probe(clang_bin, options)
++    ):
++        cache_dep_manifest.note_uncacheable()
++    return builtin_abi
++
++
+ def resolve_clang_langmode(
+     lang: str | None,
+     headers: list[Path],
+@@ -707,11 +721,11 @@ class ClangBackend:
+             # The same options the parse was given, in the same order (the
              # ``gcc_options`` string, then ``gcc_option_tokens``): a probe that
              # drops ``-m32`` measures the host's builtins, not the parsed target's.
-             parser.builtin_abi = probe_builtin_abi(
+-            parser.builtin_abi = probe_builtin_abi(
 -                str(clang_bin), probe_option_tokens(r.gcc_options, r.gcc_option_tokens)
++            parser.builtin_abi = _builtin_abi_for_context(
 +                str(clang_bin),
-+                probe_option_tokens(
-+                    r.gcc_options, r.gcc_option_tokens, frontend_context=resolved_kind
-+                ),
++                probe_option_tokens(r.gcc_options, r.gcc_option_tokens),
++                resolved_kind,
              )
-             if parser.builtin_abi is None:
-                 cache_dep_manifest.note_uncacheable()
+-            if parser.builtin_abi is None:
+-                cache_dep_manifest.note_uncacheable()
+             if resolved_kind is None:  # a DPC++ dump keeps these facts unset
+                 parser.enum_underlying_types = probe_enum_types(
+                     r,

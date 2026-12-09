@@ -15,10 +15,10 @@ def summary(path):
         out[key] = {"n": len(hits), "cpu": round(sum(x.get("cpu", 0) for x in hits), 2),
                     "wall": round(sum(x.get("wall", 0) for x in hits), 2)}
     if "graph_decode" in groups:
-        callers = collections.Counter(next(
-            (label for label in ("_check_private_header_leak", "edge_coverage_report", "public_enum_arguments", "internal_leak")
-             if label in row["caller"]), row["caller"].split("/")[-1]
-        ) for row in groups["graph_decode"])
+        callers = collections.Counter(
+            " / ".join(row["caller"].split("/")[0:15])
+            for row in groups["graph_decode"]
+        )
         out["graph_callers"] = dict(callers)
     if "closure-gate" in groups:
         rows = groups["closure-gate"]

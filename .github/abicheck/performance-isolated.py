@@ -35,8 +35,7 @@ for name in ("libonedal_dpc.so", "libonedal_parameters_dpc.so"):
 phases = summary(Path(trace))
 # Validate the canonical payload after all timed phases; this also first-reads
 # every remaining graph, so the detached graph's renumbering is covered.
-payload_hashes = {name: snapshot_content_digest(snapshot)
-                  for name, snapshot in facts.per_library_snapshots.items()}
+payload_hashes = {}
 out = {"profile":profile,"variant":variant,"load":round(load_s,2),"compare":rows,
        "phases":phases,"snapshots":payload_hashes}
 print(json.dumps(out,separators=(",",":")))

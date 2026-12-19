@@ -345,17 +345,18 @@ public:
         }
 
 #if !defined(DAAL_REF) && defined(__AVX512F__)
-        if (_rhs && _radiusSquared >= 0)
+        if (_rhs)
         {
-            // Recheck ambiguous DBSCAN edges directly to avoid cancellation in the norm identity.
+            // Near zero for kNN or the DBSCAN boundary, subtraction of norms can obscure the decision.
+            const FPType boundary  = _radiusSquared >= 0 ? _radiusSquared : FPType(0);
             const FPType tolerance = (nColsA + 8) * std::numeric_limits<FPType>::epsilon() * 4;
             for (size_t i = 0; i < nRowsC; ++i)
             {
                 for (size_t j = 0; j < nColsC; ++j)
                 {
-                    FPType & d = res[i * nColsC + j];
-                    if (std::abs(d - _radiusSquared) <= tolerance * (aa[i] + bb[j] + _radiusSquared))
-                        d = computeDistance(a + i * nColsA, b + j * nColsA, nColsA);
+                    FPType & d         = res[i * nColsC + j];
+                    const FPType delta = _radiusSquared >= 0 ? std::abs(d - boundary) : d;
+                    if (delta <= tolerance * (aa[i] + bb[j] + boundary)) d = distancePow2<FPType, cpu>(a + i * nColsA, b + j * nColsA, nColsA);
                 }
             }
         }

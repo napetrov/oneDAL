@@ -98,7 +98,7 @@ TEMPLATE_LIST_TEST_M(knn_batch_test,
                      "[synthetic-dataset][knn][integration][batch][test]",
                      knn_bf_cls_float_only) {
     SKIP_IF(this->get_policy().is_gpu());
-    constexpr std::int64_t n = 513, d = 64;
+    constexpr std::int64_t n = 2049, d = 64;
     std::vector<float> x(n * d, 3.f), y(n * d, 1.f);
     std::fill_n(x.begin(), d, 1.f);
     std::fill_n(x.begin() + d, d, 1.004f);
@@ -115,14 +115,19 @@ TEMPLATE_LIST_TEST_M(knn_batch_test,
     } restore;
     daal_set_float32_matmul_precision(daal::internal::Float32MatmulPrecision::adaptive_bf16);
     const auto model = this->train(desc, train, this->arange(n)).get_model();
-    const auto result = this->infer(desc, query, model);
-    this->exact_nearest_indices_check(train, query, result);
     using impl_t = backend::brute_force_model_impl<task::classification>;
     const auto impl = backend::dynamic_cast_to_knn_model<task::classification, impl_t>(model);
+    const auto small = homogen_table::wrap(y.data(), 512, d);
+    this->exact_nearest_indices_check(train, small, this->infer(desc, small, model));
+    REQUIRE_FALSE(impl->get_distance_cache());
+    const auto result = this->infer(desc, query, model);
+    this->exact_nearest_indices_check(train, query, result);
     const auto first = impl->get_distance_cache();
     this->exact_nearest_indices_check(train, query, this->infer(desc, query, model));
     REQUIRE(impl->get_distance_cache() == first);
     std::swap_ranges(x.begin(), x.begin() + d, x.end() - d);
+    this->exact_nearest_indices_check(train, small, this->infer(desc, small, model));
+    REQUIRE(impl->get_distance_cache() == first);
     this->exact_nearest_indices_check(train, query, this->infer(desc, query, model));
     if (first) {
         REQUIRE(impl->get_distance_cache() != first);

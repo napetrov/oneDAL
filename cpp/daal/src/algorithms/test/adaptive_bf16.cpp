@@ -22,6 +22,28 @@
 #if !defined(DAAL_REF) && defined(TARGET_X86_64)
 namespace daal::internal
 {
+TEST("Adaptive BF16 preparation limits", "[unit]")
+{
+    REQUIRE(adaptiveBF16Bytes(nullptr) == 256 * 1024 * 1024);
+    REQUIRE(adaptiveBF16Bytes("1") == 1048576);
+    for (const char * value : { "", "0", "-1", "2MB", "18446744073709551616" }) REQUIRE(adaptiveBF16Bytes(value) == 0);
+    constexpr size_t required = 32769 * 8 + 2 * sizeof(unsigned);
+    AdaptiveBF16Budget budget(required);
+    REQUIRE_FALSE(budget.take(SIZE_MAX, 2));
+    REQUIRE_FALSE(budget.take(1, SIZE_MAX));
+    REQUIRE_FALSE(AdaptiveBF16Budget(required - 1).take(1, 32769, true));
+    REQUIRE(budget.take(1, 32769, true));
+    REQUIRE_FALSE(budget.take(1, 1));
+    REQUIRE_FALSE(useAdaptiveKnn(255, true));
+    REQUIRE(useAdaptiveKnn(256, true));
+    REQUIRE_FALSE(useAdaptiveKnn(1023, false));
+    REQUIRE(useAdaptiveKnn(1024, false));
+    REQUIRE_FALSE(useAdaptiveKnn(1024, false, true));
+    REQUIRE(useAdaptiveKnn(2048, false, true));
+    REQUIRE_FALSE(useAdaptiveKnn(256, true, true));
+    REQUIRE(useAdaptiveKnn(512, true, true));
+}
+
 TEST("Adaptive BF16 scans the full input on every preparation", "[unit]")
 {
     AdaptiveBF16Operand<DAAL_BASE_CPU> a;

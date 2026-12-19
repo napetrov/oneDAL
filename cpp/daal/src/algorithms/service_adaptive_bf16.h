@@ -24,6 +24,7 @@ class AdaptiveBF16Cache;
 }
 #if !defined(DAAL_REF) && defined(TARGET_X86_64)
     #include <cmath>
+    #include <cstdlib>
     #include <cstring>
     #include <limits>
     #include <type_traits>
@@ -40,6 +41,49 @@ inline MKL_BF16 roundToBF16(float value)
     uint32_t bits;
     std::memcpy(&bits, &value, sizeof(bits));
     return static_cast<MKL_BF16>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16);
+}
+
+inline size_t adaptiveBF16Bytes(const char * mb)
+{
+    constexpr size_t unit = 1024 * 1024;
+    if (!mb) return 256 * unit;
+    size_t value = 0;
+    for (; *mb; ++mb)
+    {
+        if (*mb < '0' || *mb > '9') return 0;
+        const size_t digit = *mb - '0';
+        if (value > (SIZE_MAX / unit - digit) / 10) return 0;
+        value = value * 10 + digit;
+    }
+    return value * unit;
+}
+
+// Bound the prepared operands of one operation, including the optional training copy.
+class AdaptiveBF16Budget
+{
+public:
+    static constexpr size_t chunk = 32768;
+    explicit AdaptiveBF16Budget(size_t bytes = adaptiveBF16Bytes(std::getenv("ONEDAL_ADAPTIVE_BF16_MAX_MB"))) : remaining(bytes) {}
+
+    bool take(size_t rows, size_t features, bool snapshot = false)
+    {
+        const size_t bytes = 2 * sizeof(MKL_BF16) + (snapshot ? sizeof(float) : 0);
+        if (!rows || !features || rows > remaining / bytes / features) return false;
+        const size_t count  = rows * features;
+        const size_t blocks = 1 + (count - 1) / chunk;
+        if (blocks > (remaining - count * bytes) / sizeof(unsigned)) return false;
+        remaining -= count * bytes + blocks * sizeof(unsigned);
+        return true;
+    }
+
+private:
+    size_t remaining;
+};
+
+inline bool useAdaptiveKnn(size_t queries, bool cached, bool split = false)
+{
+    // The first inference also has to convert and copy the training set.
+    return queries >= (cached ? 256u : 1024u) * (split ? 2u : 1u);
 }
 
 template <CpuType cpu>
@@ -61,20 +105,20 @@ public:
         return !row.status().ok() || !row.get() || needsSplit(row.get(), table.getNumberOfColumns());
     }
 
-    bool prepare(const NumericTable & table)
+    bool prepare(const NumericTable & table, bool allowResidual = true)
     {
         const size_t rows = table.getNumberOfRows();
         const size_t cols = table.getNumberOfColumns();
         if (!cols || rows > SIZE_MAX / sizeof(float) / cols) return false;
         ReadRows<float, cpu> block(const_cast<NumericTable &>(table), 0, rows);
-        return block.status().ok() && prepare(block.get(), rows * cols);
+        return block.status().ok() && prepare(block.get(), rows * cols, allowResidual);
     }
 
     bool prepare(const float * src, size_t count, bool allowResidual = true)
     {
         if (!src || !count || count > SIZE_MAX / sizeof(float)) return false;
         if (_hi.size() != count && !_hi.reset(count)) return false;
-        constexpr size_t chunk = 32768;
+        constexpr size_t chunk = AdaptiveBF16Budget::chunk;
         const size_t blocks    = 1 + (count - 1) / chunk;
         if (_flags.size() != blocks && !_flags.reset(blocks)) return false;
 

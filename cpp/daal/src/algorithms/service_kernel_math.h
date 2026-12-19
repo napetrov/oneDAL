@@ -258,8 +258,16 @@ public:
             if (!useAdaptiveBF16(m, n, k) || k != _b.getNumberOfColumns() || n > SIZE_MAX / sizeof(float) / k) return;
             // Packing a single pair of tiles costs more than SGEMM.
             if (m < 256 && n < 256) return;
-            if (_left.needsSplit(_a) && (&_a == &_b || _right.needsSplit(_b))) return;
-            if (!_left.prepare(_a)) return;
+            const bool same = &_a == &_b;
+            if (!same && !useAdaptiveKnn(m, cache && cache->get())) return;
+            AdaptiveBF16Budget budget;
+            if (!budget.take(m, k) || (!same && !budget.take(n, k, cache != nullptr))) return;
+            const bool splitA = _left.needsSplit(_a);
+            if (same && splitA) return;
+            const bool splitB = !same && _right.needsSplit(_b);
+            if (splitA && splitB) return;
+            if (!same && !useAdaptiveKnn(m, cache && cache->get(), splitA || splitB)) return;
+            if (!_left.prepare(_a, !same)) return;
             if (&_a == &_b)
             {
                 if (!_left.hasResidual()) _rhs = &_left;
@@ -273,6 +281,7 @@ public:
             {
                 if (!cache->get() || !(*cache)->matches(block.get(), n * k))
                 {
+                    if (!useAdaptiveKnn(m, false, !allowResidual || splitB) || (cache->get() && !budget.take(n, k, true))) return;
                     services::SharedPtr<AdaptiveBF16Cache> next(new AdaptiveBF16Cache());
                     if (!next.get() || !next->prepare(block.get(), n * k, allowResidual)) return;
                     *cache = next;

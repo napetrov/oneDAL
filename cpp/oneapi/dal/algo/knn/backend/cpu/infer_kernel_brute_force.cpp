@@ -115,8 +115,7 @@ static infer_result<Task> call_daal_kernel(const context_cpu& ctx,
     check_infer_column_count(trained->get_data().get_column_count(), data.get_column_count());
     std::shared_ptr<const cpu_distance_cache> previous;
     cpu_distance_cache local;
-    if (daal_get_float32_matmul_precision() ==
-        daal::internal::Float32MatmulPrecision::adaptive_bf16) {
+    if constexpr (std::is_same_v<Float, float>) {
         previous = trained->get_distance_cache();
         if (previous)
             local.value = previous->value;

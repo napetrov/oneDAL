@@ -40,6 +40,7 @@
 #include "src/services/service_defines.h"
 #include "src/threading/threading.h"
 #include "src/externals/service_blas.h"
+#include "src/algorithms/service_adaptive_bf16.h"
 #include "src/externals/service_dispatch.h"
 #include "src/externals/service_lapack.h"
 #include "src/externals/service_memory.h"
@@ -163,21 +164,12 @@ inline bool allow_bf16_gemm(DAAL_INT m, DAAL_INT n, DAAL_INT k)
     return m >= kBF16MinDim && n >= kBF16MinDim && k >= kBF16MinDim;
 }
 
-inline MKL_BF16 convert_f32_to_bf16_rne(float value)
-{
-    uint32_t bits = 0;
-    services::internal::daal_memcpy_s(&bits, sizeof(bits), &value, sizeof(value));
-    const uint32_t lsb          = (bits >> 16) & 1U;
-    const uint32_t roundingBias = 0x7FFFU + lsb;
-    return static_cast<MKL_BF16>((bits + roundingBias) >> 16);
-}
-
 inline void convert_f32_buffer_to_bf16_rne(const float * src, size_t count, MKL_BF16 * dst)
 {
     PRAGMA_OMP_SIMD
     for (size_t i = 0; i < count; ++i)
     {
-        dst[i] = convert_f32_to_bf16_rne(src[i]);
+        dst[i] = roundToBF16(src[i]);
     }
 }
 
@@ -225,9 +217,12 @@ struct BF16GemmDispatcher<float, cpu>
                 convert_f32_buffer_to_bf16_rne(b, szB, b16Buffer);
             }
 
-            // Row-major call computing C^T = A * B^T.
-            // A is stored as n x k with ld=k, B as m x k with ld=k, C as n x m with ld=m.
-            cblas_gemm_bf16bf16f32(CblasRowMajor, CblasNoTrans, CblasTrans, n, m, k, 1.0f, a16.get(), k, b16Buffer, k, 0.0f, out, m);
+            // The caller holds thread-local distance buffers. Do not run another block while waiting in MKL.
+            daal::threader_isolate([&]() {
+                const int previous = mkl_set_num_threads_local(1);
+                cblas_gemm_bf16bf16f32(CblasRowMajor, CblasNoTrans, CblasTrans, n, m, k, 1.0f, a16.get(), k, b16Buffer, k, 0.0f, out, m);
+                mkl_set_num_threads_local(previous);
+            });
             return;
         }
 
@@ -253,6 +248,45 @@ public:
     EuclideanDistances(const NumericTable & a, const NumericTable & b, bool squared = true, bool isSqrtNorm = false)
         : _a(a), _b(b), _squared(squared), _isSqrtNorm(isSqrtNorm)
     {}
+
+    void prepareGemm(services::SharedPtr<AdaptiveBF16Cache> * cache = nullptr, FPType radiusSquared = FPType(-1))
+    {
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+        if constexpr (std::is_same_v<FPType, float> && cpu == avx512)
+        {
+            const size_t m = _a.getNumberOfRows(), n = _b.getNumberOfRows(), k = _a.getNumberOfColumns();
+            if (!useAdaptiveBF16(m, n, k) || k != _b.getNumberOfColumns() || n > SIZE_MAX / sizeof(float) / k) return;
+            // Packing a single pair of tiles costs more than SGEMM.
+            if (m < 256 && n < 256) return;
+            if (_left.needsSplit(_a) && (&_a == &_b || _right.needsSplit(_b))) return;
+            if (!_left.prepare(_a)) return;
+            if (&_a == &_b)
+            {
+                if (!_left.hasResidual()) _rhs = &_left;
+                _radiusSquared = radiusSquared;
+                return;
+            }
+            ReadRows<float, cpu> block(const_cast<NumericTable &>(_b), 0, n);
+            if (!block.status().ok() || !block.get()) return;
+            const bool allowResidual = !_left.hasResidual();
+            if (cache)
+            {
+                if (!cache->get() || !(*cache)->matches(block.get(), n * k))
+                {
+                    services::SharedPtr<AdaptiveBF16Cache> next(new AdaptiveBF16Cache());
+                    if (!next.get() || !next->prepare(block.get(), n * k, allowResidual)) return;
+                    *cache = next;
+                }
+                if (allowResidual || !(*cache)->operand.hasResidual()) _rhs = &(*cache)->operand;
+            }
+            else if (_right.prepare(block.get(), n * k, allowResidual))
+                _rhs = &_right;
+        }
+#else
+        (void)cache;
+        (void)radiusSquared;
+#endif
+    }
 
     ~EuclideanDistances() override {}
 
@@ -286,7 +320,7 @@ public:
         const size_t nRowsC = nRowsA;
         const size_t nColsC = nRowsB;
 
-        computeABt(a, b, nRowsA, nColsA, nRowsB, res);
+        computeABt(a, b, nRowsA, nColsA, nRowsB, res, aOffset, bOffset);
 
         const FPType * const aa = normBufferA.get() + aOffset;
         const FPType * const bb = (&_a == &_b) ? normBufferA.get() + bOffset : normBufferB.get() + bOffset;
@@ -301,6 +335,22 @@ public:
             }
         }
 
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+        if (_rhs && _radiusSquared >= 0)
+        {
+            // Recheck ambiguous DBSCAN edges directly to avoid cancellation in the norm identity.
+            const FPType tolerance = (nColsA + 8) * std::numeric_limits<FPType>::epsilon() * 4;
+            for (size_t i = 0; i < nRowsC; ++i)
+            {
+                for (size_t j = 0; j < nColsC; ++j)
+                {
+                    FPType & d = res[i * nColsC + j];
+                    if (std::abs(d - _radiusSquared) <= tolerance * (aa[i] + bb[j] + _radiusSquared))
+                        d = computeDistance(a + i * nColsA, b + j * nColsA, nColsA);
+                }
+            }
+        }
+#endif
         if (!_squared)
         {
             daal::internal::MathInst<FPType, cpu> math;
@@ -435,12 +485,23 @@ protected:
         return safeStat.detach();
     }
 
-    void computeABt(const FPType * const a, const FPType * const b, const size_t nRowsA, const size_t nColsA, const size_t nRowsB, FPType * const out)
+    void computeABt(const FPType * const a, const FPType * const b, const size_t nRowsA, const size_t nColsA, const size_t nRowsB, FPType * const out,
+                    size_t aOffset = 0, size_t bOffset = 0)
     {
 #if !defined(DAAL_REF) && defined(__AVX512F__)
+        if constexpr (std::is_same_v<FPType, float> && cpu == avx512)
+        {
+            if (_rhs)
+            {
+                _left.multiply(*_rhs, aOffset, bOffset, nRowsA, nRowsB, nColsA, 1.f, 0.f, out);
+                return;
+            }
+        }
         BF16GemmDispatcher<FPType, cpu>::compute(a, b, static_cast<DAAL_INT>(nRowsB), static_cast<DAAL_INT>(nRowsA), static_cast<DAAL_INT>(nColsA),
                                                  out);
 #else
+        (void)aOffset;
+        (void)bOffset;
         const char transa = 't', transb = 'n';
         const DAAL_INT m = nRowsB, n = nRowsA, k = nColsA;
         const FPType alpha = FPType(1), beta = FPType(0);
@@ -453,6 +514,11 @@ protected:
     const bool _squared;
     const bool _isSqrtNorm;
 
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+    AdaptiveBF16Operand<cpu> _left, _right;
+    const AdaptiveBF16Operand<cpu> * _rhs = nullptr;
+    FPType _radiusSquared                 = FPType(-1);
+#endif
     TArray<FPType, cpu> normBufferA;
     TArray<FPType, cpu> normBufferB;
 };

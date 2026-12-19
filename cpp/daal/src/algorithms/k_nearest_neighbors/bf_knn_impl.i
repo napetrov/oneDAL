@@ -61,7 +61,7 @@ public:
                                 DAAL_UINT64 resultsToEvaluate, const NumericTable * trainTable, const NumericTable * testTable,
                                 const NumericTable * trainLabelTable, NumericTable * testLabelTable, NumericTable * indicesTable,
                                 NumericTable * distancesTable, bf_knn_classification::prediction::internal::PairwiseDistanceType pairwiseDistance,
-                                const double minkowskiDegree)
+                                const double minkowskiDegree, services::SharedPtr<AdaptiveBF16Cache> * cache = nullptr)
     {
         using bf_knn_classification::prediction::internal::PairwiseDistanceType;
 
@@ -82,9 +82,11 @@ public:
 
         services::SharedPtr<PairwiseDistances<FPType, cpu> > dist;
 
-        if (pairwiseDistance == PairwiseDistanceType::minkowski && minkowskiDegree == 2.0)
+        if (pairwiseDistance == PairwiseDistanceType::euclidean || (pairwiseDistance == PairwiseDistanceType::minkowski && minkowskiDegree == 2.0))
         {
-            dist.reset(new EuclideanDistances<FPType, cpu>(*testTable, *trainTable, true));
+            auto * euclidean = new EuclideanDistances<FPType, cpu>(*testTable, *trainTable, true);
+            dist.reset(euclidean);
+            euclidean->prepareGemm(cache);
         }
         else if (pairwiseDistance == PairwiseDistanceType::minkowski)
         {
@@ -103,7 +105,7 @@ public:
             dist.reset(new EuclideanDistances<FPType, cpu>(*testTable, *trainTable, true));
         }
 
-        dist->init();
+        DAAL_CHECK_STATUS_VAR(dist->init());
 
         const size_t outBlockSize = 128;
         const size_t inBlockSize  = 128;

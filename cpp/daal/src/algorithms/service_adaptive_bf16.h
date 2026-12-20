@@ -80,6 +80,18 @@ private:
     size_t remaining;
 };
 
+inline bool adaptiveExperiment(const char * name)
+{
+    const char * value = std::getenv(name);
+    return value && std::strcmp(value, "1") == 0;
+}
+
+inline bool adaptiveKnnOneProduct()
+{
+    static const bool enabled = adaptiveExperiment("ONEDAL_ADAPTIVE_KNN_ONE_PRODUCT");
+    return enabled;
+}
+
 inline bool useAdaptiveKnn(size_t queries, bool cached, bool split = false)
 {
     // The first inference also has to convert and copy the training set.
@@ -91,6 +103,7 @@ class AdaptiveBF16Operand
 {
 public:
     bool hasResidual() const { return _split; }
+    bool rounded() const { return _rounded; }
 
     // A prefix can reject a one-component representation. Acceptance still scans every element.
     static bool needsSplit(const float * src, size_t count)
@@ -105,16 +118,16 @@ public:
         return !row.status().ok() || !row.get() || needsSplit(row.get(), table.getNumberOfColumns());
     }
 
-    bool prepare(const NumericTable & table, bool allowResidual = true)
+    bool prepare(const NumericTable & table, bool allowResidual = true, bool roundOnly = false)
     {
         const size_t rows = table.getNumberOfRows();
         const size_t cols = table.getNumberOfColumns();
         if (!cols || rows > SIZE_MAX / sizeof(float) / cols) return false;
         ReadRows<float, cpu> block(const_cast<NumericTable &>(table), 0, rows);
-        return block.status().ok() && prepare(block.get(), rows * cols, allowResidual);
+        return block.status().ok() && prepare(block.get(), rows * cols, allowResidual, roundOnly);
     }
 
-    bool prepare(const float * src, size_t count, bool allowResidual = true)
+    bool prepare(const float * src, size_t count, bool allowResidual = true, bool roundOnly = false)
     {
         if (!src || !count || count > SIZE_MAX / sizeof(float)) return false;
         if (_hi.size() != count && !_hi.reset(count)) return false;
@@ -130,8 +143,9 @@ public:
         unsigned flags = 0;
         for (size_t i = 0; i < blocks; i++) flags |= _flags[i];
         if (flags & invalid) return false;
-        _scale = (flags & needsResidual) && !(flags & offGrid) ? byteScale : 1.f;
-        _split = (flags & needsResidual) && (flags & offGrid);
+        _scale   = (flags & needsResidual) && !(flags & offGrid) ? byteScale : 1.f;
+        _rounded = (flags & needsResidual) && (flags & offGrid);
+        _split   = _rounded && !roundOnly;
         if (_split && !allowResidual) return false;
         if (_split && _lo.size() != count && !_lo.reset(count)) return false;
         threader_for_optional(blocks, 1, [&](size_t block) {
@@ -153,13 +167,14 @@ public:
     }
 
     // Row-major C = alpha * A * B^T + beta * C. Accumulate corrections first.
-    void multiply(const AdaptiveBF16Operand & b, size_t rowA, size_t rowB, MKL_INT m, MKL_INT n, MKL_INT k, float alpha, float beta,
-                  float * out) const
+    void multiply(const AdaptiveBF16Operand & b, size_t rowA, size_t rowB, MKL_INT m, MKL_INT n, MKL_INT k, float alpha, float beta, float * out,
+                  MKL_INT stride = 0) const
     {
         alpha /= _scale * b._scale;
         const int previous = mkl_set_num_threads_local(1);
         auto add           = [&](const MKL_BF16 * x, const MKL_BF16 * y) {
-            cblas_gemm_bf16bf16f32(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k, alpha, x + rowA * k, k, y + rowB * k, k, beta, out, n);
+            cblas_gemm_bf16bf16f32(CblasRowMajor, CblasNoTrans, CblasTrans, m, n, k, alpha, x + rowA * k, k, y + rowB * k, k, beta, out,
+                                   stride ? stride : n);
             beta = 1.f;
         };
         // The product of the two residuals is second order and intentionally omitted.
@@ -201,8 +216,9 @@ private:
 
     TArray<unsigned, cpu> _flags;
     TArray<MKL_BF16, cpu> _hi, _lo;
-    float _scale = 1.f;
-    bool _split  = false;
+    float _scale  = 1.f;
+    bool _split   = false;
+    bool _rounded = false;
 };
 
 // A wrapped training table may change between inferences without changing its address.
@@ -215,9 +231,9 @@ public:
         return _original.size() == count && std::memcmp(values, _original.get(), count * sizeof(float)) == 0;
     }
 
-    bool prepare(const float * values, size_t count, bool allowResidual)
+    bool prepare(const float * values, size_t count, bool allowResidual, bool roundOnly = false)
     {
-        if (!operand.prepare(values, count, allowResidual) || !_original.reset(count)) return false;
+        if (!operand.prepare(values, count, allowResidual, roundOnly) || !_original.reset(count)) return false;
         std::memcpy(_original.get(), values, count * sizeof(float));
         return true;
     }
@@ -230,14 +246,45 @@ private:
     TArray<float, avx512> _original;
 };
 
-inline bool useAdaptiveBF16(size_t rows, size_t columns, size_t features)
+enum class AdaptiveWorkload
 {
-    constexpr size_t minRows     = 128;
+    distance,
+    lloyd,
+    radial,
+    linear
+};
+
+inline bool useAdaptiveBF16(size_t rows, size_t columns, size_t features, AdaptiveWorkload op = AdaptiveWorkload::distance)
+{
+    size_t minColumns = 128;
+    size_t minRows    = 128;
+    if (op == AdaptiveWorkload::lloyd && adaptiveExperiment("ONEDAL_ADAPTIVE_SMALL_LLOYD")) minColumns = 32;
+    if (op == AdaptiveWorkload::radial) minRows = minColumns = 512;
+    if (op == AdaptiveWorkload::linear) minRows = 1024;
     constexpr size_t minFeatures = 64;
-    return daal_get_float32_matmul_precision() == Float32MatmulPrecision::adaptive_bf16 && rows >= minRows && columns >= minRows
+    return daal_get_float32_matmul_precision() == Float32MatmulPrecision::adaptive_bf16 && rows >= minRows && columns >= minColumns
            && features >= minFeatures && columns <= size_t((std::numeric_limits<MKL_INT>::max)())
            && features <= size_t((std::numeric_limits<MKL_INT>::max)()) && daal_has_amx_bf16();
 }
+
+template <CpuType cpu>
+struct AdaptiveKernelProduct
+{
+    AdaptiveBF16Operand<cpu> left, right;
+    bool ready = false;
+
+    void prepare(const NumericTable & a, const NumericTable & b, AdaptiveWorkload op)
+    {
+        const size_t m = a.getNumberOfRows(), n = b.getNumberOfRows(), k = a.getNumberOfColumns();
+        if (!useAdaptiveBF16(m, n, k, op) || k != b.getNumberOfColumns()) return;
+        AdaptiveBF16Budget budget;
+        if (!budget.take(m, k) || !budget.take(n, k)) return;
+        // RBF is sensitive to cancellation. Allow one residual only in linear products.
+        const bool linear = op == AdaptiveWorkload::linear;
+        if (left.needsSplit(a) && (!linear || right.needsSplit(b))) return;
+        ready = left.prepare(a, linear) && right.prepare(b, linear && !left.hasResidual());
+    }
+};
 } // namespace internal
 } // namespace daal
 #endif

@@ -268,12 +268,13 @@ public:
                 if (!cache || cache->get() || !budget.take(n, k)) return;
                 cache = nullptr;
             }
-            const bool splitA = _left.needsSplit(_a);
+            const bool roundOnly = !same && cache && adaptiveKnnOneProduct();
+            const bool splitA    = !roundOnly && _left.needsSplit(_a);
             if (same && splitA) return;
-            const bool splitB = !same && _right.needsSplit(_b);
+            const bool splitB = !same && !roundOnly && _right.needsSplit(_b);
             if (splitA && splitB) return;
             if (!same && !useAdaptiveKnn(m, cache && cache->get(), splitA || splitB)) return;
-            if (!_left.prepare(_a, !same && cache)) return;
+            if (!_left.prepare(_a, !same && cache, roundOnly)) return;
             if (&_a == &_b)
             {
                 if (!_left.hasResidual()) _rhs = &_left;
@@ -289,7 +290,7 @@ public:
                 {
                     if (!useAdaptiveKnn(m, false, !allowResidual || splitB) || (cache->get() && !budget.take(n, k, true))) return;
                     services::SharedPtr<AdaptiveBF16Cache> next(new AdaptiveBF16Cache());
-                    if (!next.get() || !next->prepare(block.get(), n * k, allowResidual)) return;
+                    if (!next.get() || !next->prepare(block.get(), n * k, allowResidual, roundOnly)) return;
                     *cache = next;
                 }
                 if (allowResidual || !(*cache)->operand.hasResidual()) _rhs = &(*cache)->operand;
@@ -306,7 +307,7 @@ public:
     bool needsRefinement() const
     {
 #if !defined(DAAL_REF) && defined(__AVX512F__)
-        return _rhs && (_left.hasResidual() || _rhs->hasResidual());
+        return _rhs && (_left.rounded() || _rhs->rounded());
 #else
         return false;
 #endif

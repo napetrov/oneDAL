@@ -68,6 +68,22 @@ TEST("Adaptive BF16 scans the full input on every preparation", "[unit]")
     REQUIRE_FALSE(a.prepare(x.data(), SIZE_MAX));
 }
 
+TEST("Rounded operand retains the refinement signal without a residual", "[unit]")
+{
+    AdaptiveBF16Operand<DAAL_BASE_CPU> operand;
+    float values[] = { 1.001f, 1.5f };
+    REQUIRE(operand.prepare(values, 2, false, true));
+    REQUIRE(operand.rounded());
+    REQUIRE_FALSE(operand.hasResidual());
+    REQUIRE(operand.prepare(values, 2));
+    REQUIRE(operand.hasResidual());
+    values[0] = 1.f;
+    REQUIRE(operand.prepare(values, 2, false, true));
+    REQUIRE_FALSE(operand.rounded());
+    values[0] = std::numeric_limits<float>::infinity();
+    REQUIRE_FALSE(operand.prepare(values, 2, false, true));
+}
+
 TEST("Adaptive BF16 rectangular product with offsets and accumulation", "[unit]")
 {
     if (!daal_has_amx_bf16()) return;

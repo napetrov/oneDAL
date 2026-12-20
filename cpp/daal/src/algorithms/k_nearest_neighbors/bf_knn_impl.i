@@ -188,7 +188,12 @@ protected:
                                           TlsMem<int, cpu> & tlsIdx, TlsMem<FPType, cpu> & tlsKDistances, TlsMem<int, cpu> & tlsKIndexes,
                                           TlsMem<FPType, cpu> & tlsVoting, size_t nOuterBlocks, const float * refinementData)
     {
-        const size_t candidates  = refinementData && k < nTrain ? k + services::internal::min<cpu, size_t>(2, nTrain - k) : k;
+        size_t extra = 2;
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+        // Without the residual product, rounding can displace more neighbors.
+        if (refinementData && daal::internal::adaptiveKnnOneProduct()) extra = 8;
+#endif
+        const size_t candidates  = refinementData && k < nTrain ? k + services::internal::min<cpu, size_t>(extra, nTrain - k) : k;
         const size_t inBlockSize = trainBlockSize;
         const size_t inRows      = nTrain;
         const size_t nInBlocks   = inRows / inBlockSize + (inRows % inBlockSize > 0);

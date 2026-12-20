@@ -337,7 +337,7 @@ Status KMeansBatchKernel<method, algorithmFPType, cpu>::compute(const NumericTab
     if constexpr (method == lloydDense && std::is_same_v<algorithmFPType, float> && cpu == avx512)
     {
         AdaptiveBF16Budget budget;
-        adaptive = nIter && useAdaptiveBF16(n, nClusters, p) && budget.take(n, p) && budget.take(nClusters, p)
+        adaptive = nIter && useAdaptiveBF16(n, nClusters, p, AdaptiveWorkload::lloyd) && budget.take(n, p) && budget.take(nClusters, p)
                    && !(preparedData.needsSplit(*ntData) && preparedCenters.needsSplit(inClusters, p)) && preparedData.prepare(*ntData);
     }
 #endif

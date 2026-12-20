@@ -222,6 +222,8 @@ public:
         return true;
     }
 
+    const float * original() const { return _original.get(); }
+
     AdaptiveBF16Operand<avx512> operand;
 
 private:

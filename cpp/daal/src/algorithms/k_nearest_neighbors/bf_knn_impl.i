@@ -80,6 +80,7 @@ public:
             DAAL_CHECK_MALLOC(trainLabel);
         }
 
+        const float * refinementData = nullptr;
         services::SharedPtr<PairwiseDistances<FPType, cpu> > dist;
 
         if (pairwiseDistance == PairwiseDistanceType::euclidean || (pairwiseDistance == PairwiseDistanceType::minkowski && minkowskiDegree == 2.0))
@@ -87,6 +88,9 @@ public:
             auto * euclidean = new EuclideanDistances<FPType, cpu>(*testTable, *trainTable, true);
             dist.reset(euclidean);
             euclidean->prepareGemm(cache);
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+            if (cache && cache->get() && euclidean->needsRefinement()) refinementData = (*cache)->original();
+#endif
         }
         else if (pairwiseDistance == PairwiseDistanceType::minkowski)
         {
@@ -126,7 +130,8 @@ public:
 
             DAAL_CHECK_STATUS_THR(computeKNearestBlock(dist.get(), outerSize, inBlockSize, outerStart, nTrain, resultsToEvaluate, resultsToCompute,
                                                        nClasses, k, voteWeights, trainLabel, trainTable, testTable, testLabelTable, indicesTable,
-                                                       distancesTable, tlsDistances, tlsIdx, tlsKDistances, tlsKIndexes, tlsVoting, nOuterBlocks));
+                                                       distancesTable, tlsDistances, tlsIdx, tlsKDistances, tlsKIndexes, tlsVoting, nOuterBlocks,
+                                                       refinementData));
         });
 
         if (resultsToEvaluate & daal::algorithms::classifier::computeClassLabels)
@@ -181,8 +186,9 @@ protected:
                                           const NumericTable * trainTable, const NumericTable * testTable, NumericTable * testLabelTable,
                                           NumericTable * indicesTable, NumericTable * distancesTable, TlsMem<FPType, cpu> & tlsDistances,
                                           TlsMem<int, cpu> & tlsIdx, TlsMem<FPType, cpu> & tlsKDistances, TlsMem<int, cpu> & tlsKIndexes,
-                                          TlsMem<FPType, cpu> & tlsVoting, size_t nOuterBlocks)
+                                          TlsMem<FPType, cpu> & tlsVoting, size_t nOuterBlocks, const float * refinementData)
     {
+        const size_t candidates  = refinementData && k < nTrain ? k + services::internal::min<cpu, size_t>(2, nTrain - k) : k;
         const size_t inBlockSize = trainBlockSize;
         const size_t inRows      = nTrain;
         const size_t nInBlocks   = inRows / inBlockSize + (inRows % inBlockSize > 0);
@@ -203,7 +209,7 @@ protected:
         SafeStatus safeStat;
 
         daal::static_tls<BruteForceTask *> tlsTask([=, &safeStat]() {
-            auto tlsData = BruteForceTask::create(inBlockSize, iSize, k);
+            auto tlsData = BruteForceTask::create(inBlockSize, iSize, candidates);
             if (!tlsData)
             {
                 safeStat.add(services::ErrorMemoryAllocationFailed);
@@ -243,7 +249,7 @@ protected:
                 {
                     DAAL_ASSERT(inRows + j1 <= static_cast<size_t>(services::internal::MaxVal<int>::get()));
                     DAAL_ASSERT(inRows + i * jSize <= static_cast<size_t>(services::internal::MaxVal<int>::get()));
-                    updateLocalNeighbours(indexes, idx, jSize, i, k, maxs, distancesBuff, j1, heapsLocal[i]);
+                    updateLocalNeighbours(indexes, idx, jSize, i, candidates, maxs, distancesBuff, j1, heapsLocal[i]);
                 }
             }
         });
@@ -258,7 +264,7 @@ protected:
 
         for (size_t i = 0; i < iSize; ++i)
         {
-            heaps[i].init(k);
+            heaps[i].init(candidates);
         }
 
         tlsTask.reduce([&](BruteForceTask * tls) {
@@ -268,12 +274,49 @@ protected:
                 const size_t size = heapsLocal[i].size();
                 for (size_t j = 0; j < size; ++j)
                 {
-                    heaps[i].replaceMaxIfNeeded(heapsLocal[i][j], k);
+                    heaps[i].replaceMaxIfNeeded(heapsLocal[i][j], candidates);
                 }
             }
 
             delete tls;
         });
+
+        if (refinementData)
+        {
+            // Re-rank the expanded shortlist before truncating it to k.
+            const size_t dim = trainTable->getNumberOfColumns();
+            HeapType exact;
+            DAAL_CHECK_MALLOC(exact.init(k));
+            for (size_t i = 0; i < iSize; ++i)
+            {
+                exact.reset();
+                auto evaluate = [&](size_t index) {
+                    Neighbors point;
+                    point.index      = index;
+                    const FPType * x = testData + i * dim;
+                    const float * y  = refinementData + point.index * dim;
+                    double sum       = 0;
+                    PRAGMA_OMP_SIMD_ARGS(reduction(+ : sum))
+                    for (size_t l = 0; l < dim; ++l)
+                    {
+                        const double delta = double(x[l]) - y[l];
+                        sum += delta * delta;
+                    }
+                    point.distance = static_cast<FPType>(sum);
+                    exact.replaceMaxIfNeeded(point, k);
+                };
+                for (size_t j = 0; j < heaps[i].size(); ++j) evaluate(heaps[i][j].index);
+                // A small gap at the cutoff can hide a closer point outside the shortlist.
+                constexpr FPType margin = FPType(0.0002);
+                if (candidates < nTrain && heaps[i].getMax()->distance <= exact.getMax()->distance * (FPType(1) + margin))
+                {
+                    exact.reset();
+                    for (size_t j = 0; j < nTrain; ++j) evaluate(j);
+                }
+                heaps[i].reset();
+                for (size_t j = 0; j < k; ++j) heaps[i].push(exact[j], k);
+            }
+        }
 
         for (size_t i = 0; i < iSize; i++)
         {
@@ -373,7 +416,7 @@ protected:
             heap.replaceMaxIfNeeded(neigh, k);
         }
 
-        maxs[i] = heap.getMax()->distance;
+        if (heap.size() == k) maxs[i] = heap.getMax()->distance;
     }
 
     services::Status uniformWeightedVoting(const size_t nClasses, const size_t k, const size_t n, const size_t nTrain, int * indices,

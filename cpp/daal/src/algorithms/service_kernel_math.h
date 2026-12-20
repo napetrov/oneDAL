@@ -261,13 +261,19 @@ public:
             const bool same = &_a == &_b;
             if (!same && !useAdaptiveKnn(m, cache && cache->get())) return;
             AdaptiveBF16Budget budget;
-            if (!budget.take(m, k) || (!same && !budget.take(n, k, cache != nullptr))) return;
+            if (!budget.take(m, k)) return;
+            if (!same && !budget.take(n, k, cache != nullptr))
+            {
+                // Large one-shot queries can pack both operands without retaining a training snapshot.
+                if (!cache || cache->get() || !budget.take(n, k)) return;
+                cache = nullptr;
+            }
             const bool splitA = _left.needsSplit(_a);
             if (same && splitA) return;
             const bool splitB = !same && _right.needsSplit(_b);
             if (splitA && splitB) return;
             if (!same && !useAdaptiveKnn(m, cache && cache->get(), splitA || splitB)) return;
-            if (!_left.prepare(_a, !same)) return;
+            if (!_left.prepare(_a, !same && cache)) return;
             if (&_a == &_b)
             {
                 if (!_left.hasResidual()) _rhs = &_left;
@@ -288,12 +294,21 @@ public:
                 }
                 if (allowResidual || !(*cache)->operand.hasResidual()) _rhs = &(*cache)->operand;
             }
-            else if (_right.prepare(block.get(), n * k, allowResidual))
+            else if (_right.prepare(block.get(), n * k, false))
                 _rhs = &_right;
         }
 #else
         (void)cache;
         (void)radiusSquared;
+#endif
+    }
+
+    bool needsRefinement() const
+    {
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+        return _rhs && (_left.hasResidual() || _rhs->hasResidual());
+#else
+        return false;
 #endif
     }
 

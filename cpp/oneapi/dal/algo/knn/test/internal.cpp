@@ -134,4 +134,26 @@ TEMPLATE_LIST_TEST_M(knn_batch_test,
     }
 }
 
+TEMPLATE_LIST_TEST_M(knn_batch_test,
+                     "mixed BF16 retains the tenth neighbor across truncation",
+                     "[synthetic-dataset][knn][integration][batch][test]",
+                     knn_bf_cls_float_only) {
+    SKIP_IF(this->get_policy().is_gpu());
+    constexpr std::int64_t n = 256, m = 2048, d = 784, k = 10;
+    std::vector<float> x(n * d, 4.f), y(m * d, 1.f);
+    std::fill_n(x.begin(), 9 * d, 1.f);
+    std::fill_n(x.begin() + 9 * d, d, 1.501002f);
+    const auto competitors = GENERATE(1, 9);
+    std::fill_n(x.begin() + 10 * d, competitors * d, 1.501005f);
+    const auto train = homogen_table::wrap(x.data(), n, d);
+    const auto query = homogen_table::wrap(y.data(), m, d);
+    const auto desc = this->get_descriptor(n, k);
+    const auto model = this->train(desc, train, this->arange(n)).get_model();
+    const auto result = this->infer(desc, query, model);
+    const auto indices = row_accessor<const std::int32_t>(result.get_indices()).pull();
+    for (std::int64_t i = 0; i < m; ++i) {
+        REQUIRE(indices[i * k + k - 1] == 9);
+    }
+}
+
 } // namespace oneapi::dal::knn::test

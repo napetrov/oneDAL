@@ -45,8 +45,8 @@ These thresholds are implementation details and may change.
 * Brute-force Euclidean kNN requires at least 128 training rows and at most
   one neighbor per 32 training rows. Start with at least 1024 queries for
   a new training operand or 256 for a reusable snapshot. Double these
-  minima for a residual product. The number of 128-query blocks must
-  cover the worker threads.
+  minima for a residual product. The number of query blocks must cover the worker
+  threads. Blocks contain 64 or 128 queries and 128 or 256 training rows.
 * Dense Lloyd training starts at 128 rows and 128 centers. Centers are
   prepared again each iteration. A later iteration may switch to FP32.
 * Full Euclidean DBSCAN and brute-force Euclidean HDBSCAN require at
@@ -55,20 +55,37 @@ These thresholds are implementation details and may change.
 * Linear kernels require at least 1024 by 256 output entries and RBF
   kernels at least 512 by 512. Rectangular outputs are supported.
 
+The dense CPU backends select internal hyperparameters once per call.
+They use the operation, dimensions, L2 cache size and maximum worker count.
+For example, kNN uses 64 queries per block for up to 128 features or
+fewer than 128 queries per worker. With at least 512 features and 2 MiB
+of L2 it can use 256 training rows per block. These are heuristics.
+The selector does not time the workload or change the precision setting.
+
 Precision and cost
 ------------------
 
 BF16 products accumulate in FP32. Where supported, a second product
 includes the rounding residual of one operand. If both operands require
-correction, the standard adaptive policy falls back. RBF and self-distance
+correction, only the dense linear kernel can use a third product.
+This requires at least 2048 output rows, 1024 output columns, 512 features
+and 2 MiB of L2 with a known worker count. For inputs split into high and
+low parts, the kernel adds high times high, high times low and low times
+high. It omits low times low. This saves one multiplication at the cost
+of an extra source of error. Smaller two-residual cases fall back to FP32.
+RBF and self-distance
 products require both operands to fit a single component. Nonzero
 magnitudes outside [2^-50, 2^52), infinities and NaNs prevent preparation.
 
 The kNN filter recomputes candidate distances directly before insertion.
 Large common offsets can make the lower bound too loose to discard
 candidates. Direct recomputation can then dominate runtime. The final
-FP32 keys can tie. Even STRICT can lose small distances when subtracting
-large norms. For sensitive workloads compare with an independent
+FP32 keys can tie. Both STRICT and adaptive FP32 fallback recompute
+small squared distances using coordinate differences. For tightly grouped
+dense inputs with at least 128 rows per table they may subtract a common
+origin first. This requires a checked copy of both tables, up to 256 MiB
+in STRICT or charged to the adaptive preparation budget. The trigger
+for recomputation is heuristic. For sensitive workloads compare with an independent
 higher-precision reference using direct coordinate differences.
 
 Check neighbor recall, cluster assignments, iteration counts and kernel

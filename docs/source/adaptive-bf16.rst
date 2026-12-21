@@ -59,7 +59,9 @@ The dense CPU backends select internal hyperparameters once per call.
 They use the operation, dimensions, L2 cache size and maximum worker count.
 For example, kNN uses 64 queries per block for up to 128 features or
 fewer than 128 queries per worker. With at least 512 features and 2 MiB
-of L2 it can use 256 training rows per block. These are heuristics.
+of L2 it can use 256 training rows per block if their BF16 panel fits
+in L2. If even 128 BF16 rows exceed L2, kNN requires at least 512
+training rows to try adaptive preparation. These are heuristics.
 The selector does not time the workload or change the precision setting.
 
 Precision and cost

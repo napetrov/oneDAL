@@ -66,7 +66,9 @@ struct AdaptiveGemmParameters
         if (op == AdaptiveWorkload::knn)
         {
             if (features <= 128 || rows / threads < 128) p.queryBlock = 64;
-            if (features >= 512 && l2 >= 2 * 1024 * 1024) p.trainBlock = 256;
+            // A wide training panel can evict the query panel before it is reused.
+            if (features >= 512 && l2 >= 2 * 1024 * 1024 && features <= l2 / 256 / sizeof(uint16_t)) p.trainBlock = 256;
+            if (features > l2 / 128 / sizeof(uint16_t)) p.minColumns = 512;
         }
         if (op == AdaptiveWorkload::linear || op == AdaptiveWorkload::radial || op == AdaptiveWorkload::distance || op == AdaptiveWorkload::lloyd)
         {

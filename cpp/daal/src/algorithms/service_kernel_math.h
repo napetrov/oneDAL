@@ -277,9 +277,8 @@ public:
             const size_t m = _a.getNumberOfRows(), n = _b.getNumberOfRows(), k = _a.getNumberOfColumns();
             const size_t threads = _daal_threader_get_max_threads();
             if (k != _b.getNumberOfColumns() || !useAdaptiveKnn(m, n, k, neighbors, threads, cache->get(), false, params)) return false;
-            const size_t limit = adaptiveBF16Bytes(std::getenv("ONEDAL_ADAPTIVE_BF16_MAX_MB"));
-            if (reserved > limit) return false;
-            AdaptiveBF16Budget budget(limit - reserved);
+            if (reserved > adaptiveBF16BudgetBytes) return false;
+            AdaptiveBF16Budget budget(adaptiveBF16BudgetBytes - reserved);
             if (!budget.take(m, k)) return false;
             const bool snapshot = budget.take(n, k, true);
             if (!snapshot && (cache->get() || !budget.take(n, k))) return false;

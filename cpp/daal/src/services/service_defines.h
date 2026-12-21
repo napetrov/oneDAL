@@ -64,7 +64,7 @@ DAAL_EXPORT DAAL_UINT64 daal_serv_cpu_feature_detect();
  *     Experimental dense FP32 kNN, Lloyd, DBSCAN, HDBSCAN without the linkage tree,
  *     linear and RBF kernels. Cluster assignments and kernel values can change.
  *     kNN uses up to two BF16 products for pruning and refines candidates directly.
- *     ONEDAL_ADAPTIVE_BF16_MAX_MB limits prepared buffers per call (default 256).
+ *     Prepared buffers share a 256 MiB budget per call.
  *
  * Activation:
  *   env var:       ONEDAL_FLOAT32_MATMUL_PRECISION=ALLOW_BF16, REQUIRE_BF16 or ADAPTIVE_BF16

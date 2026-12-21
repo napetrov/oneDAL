@@ -15,11 +15,11 @@
 *******************************************************************************/
 
 #include <algorithm>
-#include <cstdlib>
 #include <vector>
 
 #include "oneapi/dal/algo/knn/test/fixture.hpp"
 #include "oneapi/dal/algo/knn/backend/model_conversion.hpp"
+#include "oneapi/dal/detail/parameters/system_parameters.hpp"
 #include "oneapi/dal/detail/cpu.hpp" // detect_cpu_features
 
 #include "daal/src/services/service_defines.h" // daal_set_float32_matmul_precision
@@ -125,10 +125,16 @@ TEMPLATE_LIST_TEST_M(knn_batch_test,
     const auto result = this->infer(desc, query, model);
     this->exact_nearest_indices_check(train, query, result);
     const auto first = impl->get_distance_cache();
-    // Dedicated AMX runs must exercise preparation even when fallback gives the same indices.
-    if (std::getenv("ONEDAL_TEST_REQUIRE_ADAPTIVE_BF16")) {
+#if defined(TARGET_X86_64) && !defined(DAAL_REF)
+    // With 64 features the selector uses 64 queries per block on this cache profile.
+    const oneapi::dal::detail::system_parameters sys;
+    if (daal_has_amx_bf16() &&
+        sys.get_top_enabled_cpu_extension() == oneapi::dal::detail::cpu_extension::avx512 &&
+        sys.get_l2_cache_size() >= 2 * 1024 * 1024 &&
+        sys.get_max_number_of_threads() <= (n + 63) / 64) {
         REQUIRE(first.get() != nullptr);
     }
+#endif
     this->exact_nearest_indices_check(train, query, this->infer(desc, query, model));
     REQUIRE(impl->get_distance_cache() == first);
     std::swap_ranges(x.begin(), x.begin() + d, x.end() - d);

@@ -55,6 +55,7 @@ dal_test_suite(
     ]),
     dal_deps = [
         ":knn",
+        "@onedal//cpp/oneapi/dal/detail/parameters",
     ],
     private = True,
 )

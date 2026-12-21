@@ -95,8 +95,8 @@ values on representative data. DBSCAN recomputes distances near the
 radius. Small changes can still affect clustering and the ordering of
 near-equal distances. No speedup or bitwise equivalence is guaranteed.
 
-``ONEDAL_ADAPTIVE_BF16_MAX_MB`` sets a preparation budget in MiB per
-operation (default 256). A value of zero prevents adaptive preparation.
+Prepared operands share an internal budget of 256 MiB per operation.
+If preparation would exceed it, the operation can use FP32 instead.
 The budget does not cap process memory, output tables or backend workspace.
 A model can retain a training snapshot across calls. Benchmark the first
 call and repeated calls separately, including the cost of validation,

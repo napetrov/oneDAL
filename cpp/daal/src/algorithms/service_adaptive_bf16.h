@@ -22,10 +22,10 @@
 namespace daal::internal
 {
 class AdaptiveBF16Cache;
-}
+inline constexpr size_t adaptiveBF16BudgetBytes = 256 * 1024 * 1024;
+} // namespace daal::internal
 #if !defined(DAAL_REF) && defined(TARGET_X86_64)
     #include <cmath>
-    #include <cstdlib>
     #include <cstring>
     #include <limits>
     #include <type_traits>
@@ -44,27 +44,12 @@ inline MKL_BF16 roundToBF16(float value)
     return static_cast<MKL_BF16>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16);
 }
 
-inline size_t adaptiveBF16Bytes(const char * mb)
-{
-    constexpr size_t unit = 1024 * 1024;
-    if (!mb) return 256 * unit;
-    size_t value = 0;
-    for (; *mb; ++mb)
-    {
-        if (*mb < '0' || *mb > '9') return 0;
-        const size_t digit = *mb - '0';
-        if (value > (SIZE_MAX / unit - digit) / 10) return 0;
-        value = value * 10 + digit;
-    }
-    return value * unit;
-}
-
 // Bound the prepared operands of one operation, including the optional training copy.
 class AdaptiveBF16Budget
 {
 public:
     static constexpr size_t chunk = 32768;
-    explicit AdaptiveBF16Budget(size_t bytes = adaptiveBF16Bytes(std::getenv("ONEDAL_ADAPTIVE_BF16_MAX_MB"))) : remaining(bytes) {}
+    explicit AdaptiveBF16Budget(size_t bytes = adaptiveBF16BudgetBytes) : remaining(bytes) {}
 
     bool take(size_t rows, size_t features, bool snapshot = false)
     {

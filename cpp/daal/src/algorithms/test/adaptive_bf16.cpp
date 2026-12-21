@@ -59,9 +59,10 @@ TEST("CPU GEMM parameters respect workload, cache and worker count", "[unit]")
 
 TEST("Adaptive BF16 preparation limits", "[unit]")
 {
-    REQUIRE(adaptiveBF16Bytes(nullptr) == 256 * 1024 * 1024);
-    REQUIRE(adaptiveBF16Bytes("1") == 1048576);
-    for (const char * value : { "", "0", "-1", "2MB", "18446744073709551616" }) REQUIRE(adaptiveBF16Bytes(value) == 0);
+    REQUIRE_FALSE(AdaptiveBF16Budget(0).take(1, 1));
+    REQUIRE(AdaptiveBF16Budget().take(4095, 16384));
+    // A full 256 MiB payload leaves no room for the block flags.
+    REQUIRE_FALSE(AdaptiveBF16Budget().take(4096, 16384));
     constexpr size_t required = 32769 * 8 + 2 * sizeof(unsigned);
     AdaptiveBF16Budget budget(required);
     REQUIRE_FALSE(budget.take(SIZE_MAX, 2));

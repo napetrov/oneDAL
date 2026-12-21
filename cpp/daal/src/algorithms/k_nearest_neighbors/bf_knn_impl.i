@@ -147,12 +147,8 @@ public:
                 const auto mode = daal_get_float32_matmul_precision();
                 if (mode == Precision::strict || mode == Precision::adaptive_bf16)
                 {
-                    tolerance    = 4 * std::numeric_limits<float>::epsilon() * (nDims + 8);
-                    size_t limit = 256 * 1024 * 1024;
-#if !defined(DAAL_REF) && defined(__AVX512F__)
-                    if (mode == Precision::adaptive_bf16) limit = adaptiveBF16Bytes(std::getenv("ONEDAL_ADAPTIVE_BF16_MAX_MB"));
-#endif
-                    if (centered.prepare(*trainTable, *testTable, limit))
+                    tolerance = 4 * std::numeric_limits<float>::epsilon() * (nDims + 8);
+                    if (centered.prepare(*trainTable, *testTable, adaptiveBF16BudgetBytes))
                     {
                         trainTable = centered.training.get();
                         testTable  = centered.queries.get();

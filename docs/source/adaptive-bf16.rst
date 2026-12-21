@@ -101,3 +101,16 @@ The budget does not cap process memory, output tables or backend workspace.
 A model can retain a training snapshot across calls. Benchmark the first
 call and repeated calls separately, including the cost of validation,
 packing and any extra iterations.
+
+The adaptive mode can be slower than STRICT. A successful BF16 call
+is never timed and retried in FP32. Dispatch can skip BF16 before GEMM
+when the batch is small, the layout or values are unsupported, or the
+memory budget is insufficient. Exact candidate checks in kNN are part
+of the algorithm even when BF16 is used throughout the search.
+
+For kNN with 64 through 1024 features and at least 2 MiB of L2, the
+selector can round both operands for a single BF16 product. A wider
+error bound can increase the number of candidates checked in FP32.
+This trades fewer matrix products for more direct distance evaluations.
+The policy uses the existing precision setting and requires no extra
+algorithm-specific environment variables.

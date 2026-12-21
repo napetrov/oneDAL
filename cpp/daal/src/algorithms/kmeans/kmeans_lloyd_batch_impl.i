@@ -343,7 +343,6 @@ Status KMeansBatchKernel<method, algorithmFPType, cpu>::compute(const NumericTab
             const auto status = gemm->read(params);
             DAAL_CHECK_STATUS_VAR(status);
         }
-        if (adaptiveExperiment("ONEDAL_ADAPTIVE_SMALL_LLOYD")) params.minColumns = 32;
         adaptive = nIter && useAdaptiveBF16(n, nClusters, p, params) && budget.take(n, p) && budget.take(nClusters, p)
                    && !(preparedData.needsSplit(*ntData) && preparedCenters.needsSplit(inClusters, p)) && preparedData.prepare(*ntData);
         if (adaptive && gemm) blockSize = params.queryBlock;

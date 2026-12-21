@@ -100,7 +100,8 @@ TEMPLATE_LIST_TEST_M(knn_batch_test,
                      knn_bf_cls_float_only) {
     SKIP_IF(this->get_policy().is_gpu());
     constexpr std::int64_t n = 2049, d = 64;
-    std::vector<float> x(n * d, 3.f), y(n * d, 1.f);
+    const float query_value = GENERATE(1.f, 1.0001f);
+    std::vector<float> x(n * d, 3.f), y(n * d, query_value);
     std::fill_n(x.begin(), d, 1.001f);
     std::fill_n(x.begin() + d, d, 1.003f);
     std::fill_n(x.end() - d, d, 2.f);

@@ -32,6 +32,11 @@ TEST("CPU GEMM parameters respect workload, cache and worker count", "[unit]")
     const auto wide = Params::select(AdaptiveWorkload::knn, 2048, 784, 8, l2);
     REQUIRE(wide.queryBlock == 128);
     REQUIRE(wide.trainBlock == 256);
+    REQUIRE(wide.maxProducts == 1);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 2048, 1024, 8, l2).maxProducts == 1);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 2048, 1025, 8, l2).maxProducts == 2);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 2048, 784, 8, l2 / 2).maxProducts == 2);
+    REQUIRE(Params::select(AdaptiveWorkload::lloyd, 2048, 784, 8, l2).minColumns == 128);
     const auto streaming = Params::select(AdaptiveWorkload::knn, 2048, 16384, 8, l2);
     REQUIRE(streaming.trainBlock == 128);
     REQUIRE_FALSE(useAdaptiveKnn(2048, 129, 16384, 1, 8, false, false, streaming));

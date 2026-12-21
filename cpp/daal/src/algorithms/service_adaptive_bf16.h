@@ -81,18 +81,6 @@ private:
     size_t remaining;
 };
 
-inline bool adaptiveExperiment(const char * name)
-{
-    const char * value = std::getenv(name);
-    return value && std::strcmp(value, "1") == 0;
-}
-
-inline bool adaptiveKnnOneProduct()
-{
-    static const bool enabled = adaptiveExperiment("ONEDAL_ADAPTIVE_KNN_ONE_PRODUCT");
-    return enabled;
-}
-
 inline bool useAdaptiveKnn(size_t queries, size_t rows, size_t features, size_t neighbors, size_t threads, bool cached, bool split,
                            const AdaptiveGemmParameters & params = {})
 {

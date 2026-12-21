@@ -286,7 +286,7 @@ public:
             ReadRows<float, cpu> block(const_cast<NumericTable &>(_b), 0, n);
             if (!block.status().ok() || !block.get()) return false;
             const bool cached = cache->get() && (*cache)->matches(block.get(), n * k);
-            const bool one    = adaptiveKnnOneProduct();
+            const bool one    = params.maxProducts == 1;
             const bool a = _left.needsSplit(_a), b = _left.needsSplit(block.get(), n * k);
             if ((!one && a && b) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, !one && (a || b), params)) return false;
             if (!_left.prepare(_a, true, one)) return false;

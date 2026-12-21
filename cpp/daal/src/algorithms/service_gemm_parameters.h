@@ -65,6 +65,8 @@ struct AdaptiveGemmParameters
         // Leave enough independent row blocks to feed the workers.
         if (op == AdaptiveWorkload::knn)
         {
+            // A single rounded product widens the pruning bound. Survivors still use direct FP32 distances.
+            if (features >= 64 && features <= 1024 && l2 >= 2 * 1024 * 1024) p.maxProducts = 1;
             if (features <= 128 || rows / threads < 128) p.queryBlock = 64;
             // A wide training panel can evict the query panel before it is reused.
             if (features >= 512 && l2 >= 2 * 1024 * 1024 && features <= l2 / 256 / sizeof(uint16_t)) p.trainBlock = 256;

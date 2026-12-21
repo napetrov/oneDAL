@@ -249,23 +249,26 @@ public:
         : _a(a), _b(b), _squared(squared), _isSqrtNorm(isSqrtNorm)
     {}
 
-    void prepareSelfDistances(FPType radiusSquared = FPType(-1))
+    bool prepareSelfDistances(FPType radiusSquared, const AdaptiveGemmParameters & params)
     {
 #if !defined(DAAL_REF) && defined(__AVX512F__)
         if constexpr (std::is_same_v<FPType, float> && cpu == avx512)
         {
             const size_t n = _a.getNumberOfRows(), k = _a.getNumberOfColumns();
             AdaptiveBF16Budget budget;
-            if (&_a != &_b || n < 256 || !useAdaptiveBF16(n, n, k) || !budget.take(n, k) || !_left.prepare(_a, false)) return;
+            if (&_a != &_b || !useAdaptiveBF16(n, n, k, params) || !budget.take(n, k) || !_left.prepare(_a, false)) return false;
             _rhs           = &_left;
             _radiusSquared = radiusSquared;
+            return true;
         }
 #else
         (void)radiusSquared;
+        (void)params;
 #endif
+        return false;
     }
 
-    bool prepareKnn(services::SharedPtr<AdaptiveBF16Cache> * cache, size_t neighbors)
+    bool prepareKnn(services::SharedPtr<AdaptiveBF16Cache> * cache, size_t neighbors, const AdaptiveGemmParameters & params = {})
     {
 #if !defined(DAAL_REF) && defined(__AVX512F__)
         if constexpr (std::is_same_v<FPType, float> && cpu == avx512)
@@ -273,7 +276,7 @@ public:
             if (!cache || daal_get_float32_matmul_precision() != Float32MatmulPrecision::adaptive_bf16 || !daal_has_amx_bf16()) return false;
             const size_t m = _a.getNumberOfRows(), n = _b.getNumberOfRows(), k = _a.getNumberOfColumns();
             const size_t threads = _daal_threader_get_max_threads();
-            if (k != _b.getNumberOfColumns() || !useAdaptiveKnn(m, n, k, neighbors, threads, cache->get(), false)) return false;
+            if (k != _b.getNumberOfColumns() || !useAdaptiveKnn(m, n, k, neighbors, threads, cache->get(), false, params)) return false;
             AdaptiveBF16Budget budget;
             if (!budget.take(m, k)) return false;
             const bool snapshot = budget.take(n, k, true);
@@ -283,7 +286,7 @@ public:
             const bool cached = cache->get() && (*cache)->matches(block.get(), n * k);
             const bool one    = adaptiveKnnOneProduct();
             const bool a = _left.needsSplit(_a), b = _left.needsSplit(block.get(), n * k);
-            if ((!one && a && b) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, !one && (a || b))) return false;
+            if ((!one && a && b) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, !one && (a || b), params)) return false;
             if (!_left.prepare(_a, true, one)) return false;
             if (!snapshot)
             {
@@ -299,7 +302,7 @@ public:
             }
             const auto & right = snapshot ? (*cache)->operand : _right;
             const bool split   = _left.hasResidual() || right.hasResidual();
-            if ((_left.hasResidual() && right.hasResidual()) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, split)) return false;
+            if ((_left.hasResidual() && right.hasResidual()) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, split, params)) return false;
             _rhs   = &right;
             _error = _left.distanceError(right, k);
             return true;
@@ -307,6 +310,7 @@ public:
 #else
         (void)cache;
         (void)neighbors;
+        (void)params;
 #endif
         return false;
     }
@@ -463,14 +467,13 @@ public:
         return computeBatch(aData, bData, aOffset, aSize, bOffset, bSize, res);
     }
 
-    services::Status computeFull(FPType * const res)
+    services::Status computeFull(FPType * const res, size_t blockSize = 256)
     {
         SafeStatus safeStat;
 
-        const size_t nRowsA    = _a.getNumberOfRows();
-        const size_t nRowsB    = _b.getNumberOfRows();
-        const size_t blockSize = 256;
-        const size_t nBlocks   = nRowsA / blockSize + (nRowsA % blockSize > 0);
+        const size_t nRowsA  = _a.getNumberOfRows();
+        const size_t nRowsB  = _b.getNumberOfRows();
+        const size_t nBlocks = nRowsA / blockSize + (nRowsA % blockSize > 0);
 
         daal::threader_for(nBlocks, 1, [&](size_t iBlock) {
             const size_t i1    = iBlock * blockSize;

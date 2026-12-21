@@ -22,6 +22,32 @@
 #if !defined(DAAL_REF) && defined(TARGET_X86_64)
 namespace daal::internal
 {
+TEST("CPU GEMM parameters respect workload, cache and worker count", "[unit]")
+{
+    constexpr size_t l2 = 2 * 1024 * 1024;
+    using Params        = AdaptiveGemmParameters;
+    const auto small    = Params::select(AdaptiveWorkload::knn, 1024, 64, 8, l2);
+    REQUIRE(small.queryBlock == 64);
+    REQUIRE(small.trainBlock == 128);
+    const auto wide = Params::select(AdaptiveWorkload::knn, 2048, 784, 8, l2);
+    REQUIRE(wide.queryBlock == 128);
+    REQUIRE(wide.trainBlock == 256);
+    const auto busy = Params::select(AdaptiveWorkload::knn, 1024, 784, 16, l2);
+    REQUIRE(useAdaptiveKnn(1024, 4096, 784, 10, 16, false, false, busy));
+    REQUIRE_FALSE(useAdaptiveKnn(1024, 4096, 784, 10, 17, false, false, busy));
+    REQUIRE(Params::select(AdaptiveWorkload::linear, 2048, 784, 8, l2, 1024).maxProducts == 3);
+    REQUIRE(Params::select(AdaptiveWorkload::linear, 2048, 784, 8, l2, 1023).maxProducts == 2);
+    REQUIRE(Params::select(AdaptiveWorkload::linear, 2048, 784, 8, 0, 1024).maxProducts == 2);
+    REQUIRE(Params::select(AdaptiveWorkload::radial, 2048, 784, 8, l2).maxProducts == 1);
+    GemmHyperparameter hp;
+    REQUIRE_FALSE(hp.setValue(GemmHyperparameter::queryBlock, 0).ok());
+    REQUIRE_FALSE(hp.setValue(GemmHyperparameter::trainBlock, 512).ok());
+    REQUIRE_FALSE(hp.setValue(GemmHyperparameter::maxProducts, 4).ok());
+    Params target;
+    REQUIRE_FALSE(hp.read(target).ok());
+    REQUIRE(target.queryBlock == 128);
+}
+
 TEST("Adaptive BF16 preparation limits", "[unit]")
 {
     REQUIRE(adaptiveBF16Bytes(nullptr) == 256 * 1024 * 1024);
@@ -72,6 +98,9 @@ TEST("Adaptive BF16 scans the full input on every preparation", "[unit]")
         x.back() = value;
         REQUIRE_FALSE(a.prepare(x.data(), x.size()));
     }
+    x.front() = 1.004f;
+    x.back()  = std::numeric_limits<float>::infinity();
+    REQUIRE_FALSE(a.prepare(x.data(), x.size()));
     REQUIRE_FALSE(a.prepare(x.data(), SIZE_MAX));
 }
 

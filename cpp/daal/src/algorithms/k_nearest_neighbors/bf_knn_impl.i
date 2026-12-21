@@ -61,7 +61,8 @@ public:
                                 DAAL_UINT64 resultsToEvaluate, const NumericTable * trainTable, const NumericTable * testTable,
                                 const NumericTable * trainLabelTable, NumericTable * testLabelTable, NumericTable * indicesTable,
                                 NumericTable * distancesTable, bf_knn_classification::prediction::internal::PairwiseDistanceType pairwiseDistance,
-                                const double minkowskiDegree, services::SharedPtr<AdaptiveBF16Cache> * cache = nullptr)
+                                const double minkowskiDegree, services::SharedPtr<AdaptiveBF16Cache> * cache = nullptr,
+                                const AdaptiveGemmParameters & params = {})
     {
         using bf_knn_classification::prediction::internal::PairwiseDistanceType;
 
@@ -76,7 +77,7 @@ public:
         {
             auto * euclidean = new EuclideanDistances<FPType, cpu>(*testTable, *trainTable, true);
             dist.reset(euclidean);
-            refine = euclidean->prepareKnn(cache, k);
+            refine = euclidean->prepareKnn(cache, k, params);
         }
         else if (pairwiseDistance == PairwiseDistanceType::minkowski)
         {
@@ -109,14 +110,16 @@ public:
             DAAL_CHECK_MALLOC(trainLabel);
         }
 
-        const size_t outBlockSize = 128;
-        const size_t inBlockSize  = 128;
+        const size_t outBlockSize = refine ? params.queryBlock : 128;
+        const size_t inBlockSize  = refine ? params.trainBlock : 128;
         const size_t nOuterBlocks = nTest / outBlockSize + !!(nTest % outBlockSize);
 
+        DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, outBlockSize * sizeof(int), k);
+        DAAL_OVERFLOW_CHECK_BY_MULTIPLICATION(size_t, outBlockSize * sizeof(FPType), k);
         TlsMem<FPType, cpu> tlsDistances(inBlockSize * outBlockSize);
-        TlsMem<int, cpu> tlsIdx(outBlockSize);
-        TlsMem<FPType, cpu> tlsKDistances(inBlockSize * k);
-        TlsMem<int, cpu> tlsKIndexes(inBlockSize * k);
+        TlsMem<int, cpu> tlsIdx(inBlockSize);
+        TlsMem<FPType, cpu> tlsKDistances(outBlockSize * k);
+        TlsMem<int, cpu> tlsKIndexes(outBlockSize * k);
         TlsMem<FPType, cpu> tlsVoting(nClasses);
 
         SafeStatus safeStat;

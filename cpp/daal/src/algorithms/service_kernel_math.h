@@ -245,8 +245,8 @@ template <typename FPType, CpuType cpu>
 class EuclideanDistances : public PairwiseDistances<FPType, cpu>
 {
 public:
-    EuclideanDistances(const NumericTable & a, const NumericTable & b, bool squared = true, bool isSqrtNorm = false)
-        : _a(a), _b(b), _squared(squared), _isSqrtNorm(isSqrtNorm)
+    EuclideanDistances(const NumericTable & a, const NumericTable & b, bool squared = true, bool isSqrtNorm = false, FPType cancellationTolerance = 0)
+        : _a(a), _b(b), _squared(squared), _isSqrtNorm(isSqrtNorm), _cancellationTolerance(cancellationTolerance)
     {}
 
     bool prepareSelfDistances(FPType radiusSquared, const AdaptiveGemmParameters & params)
@@ -268,7 +268,7 @@ public:
         return false;
     }
 
-    bool prepareKnn(services::SharedPtr<AdaptiveBF16Cache> * cache, size_t neighbors, const AdaptiveGemmParameters & params = {})
+    bool prepareKnn(services::SharedPtr<AdaptiveBF16Cache> * cache, size_t neighbors, const AdaptiveGemmParameters & params = {}, size_t reserved = 0)
     {
 #if !defined(DAAL_REF) && defined(__AVX512F__)
         if constexpr (std::is_same_v<FPType, float> && cpu == avx512)
@@ -277,7 +277,9 @@ public:
             const size_t m = _a.getNumberOfRows(), n = _b.getNumberOfRows(), k = _a.getNumberOfColumns();
             const size_t threads = _daal_threader_get_max_threads();
             if (k != _b.getNumberOfColumns() || !useAdaptiveKnn(m, n, k, neighbors, threads, cache->get(), false, params)) return false;
-            AdaptiveBF16Budget budget;
+            const size_t limit = adaptiveBF16Bytes(std::getenv("ONEDAL_ADAPTIVE_BF16_MAX_MB"));
+            if (reserved > limit) return false;
+            AdaptiveBF16Budget budget(limit - reserved);
             if (!budget.take(m, k)) return false;
             const bool snapshot = budget.take(n, k, true);
             if (!snapshot && (cache->get() || !budget.take(n, k))) return false;
@@ -310,6 +312,7 @@ public:
 #else
         (void)cache;
         (void)neighbors;
+        (void)reserved;
         (void)params;
 #endif
         return false;
@@ -394,6 +397,22 @@ public:
             }
         }
 #endif
+        // Large common offsets can hide distinct points in the subtraction of squared norms.
+        if (_cancellationTolerance > 0)
+        {
+            for (size_t i = 0; i < nRowsC; ++i)
+            {
+                for (size_t j = 0; j < nColsC; ++j)
+                {
+                    FPType & d = res[i * nColsC + j];
+                    if (d <= _cancellationTolerance * (aa[i] + bb[j]))
+                    {
+                        d = distancePow2<FPType, cpu>(a + i * nColsA, b + j * nColsA, nColsA);
+                    }
+                }
+            }
+        }
+
         if (!_squared)
         {
             daal::internal::MathInst<FPType, cpu> math;
@@ -555,6 +574,7 @@ protected:
     const NumericTable & _b;
     const bool _squared;
     const bool _isSqrtNorm;
+    const FPType _cancellationTolerance;
 
 #if !defined(DAAL_REF) && defined(__AVX512F__)
     AdaptiveBF16Operand<cpu> _left, _right;

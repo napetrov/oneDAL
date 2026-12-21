@@ -18,7 +18,9 @@
 
 #include "oneapi/dal/test/engine/fixtures.hpp"
 #include "oneapi/dal/test/engine/math.hpp"
+#include "oneapi/dal/table/row_accessor.hpp"
 #include <algorithm>
+#include <cmath>
 #include <vector>
 
 namespace oneapi::dal::linear_kernel::test {
@@ -102,6 +104,23 @@ public:
 };
 
 using linear_kernel_types = COMBINE_TYPES((float, double), (linear_kernel::method::dense));
+
+TEMPLATE_LIST_TEST_M(linear_kernel_batch_test,
+                     "linear_kernel preserves small scales on normalized byte inputs",
+                     "[linear_kernel][integration][batch]",
+                     linear_kernel_types) {
+    SKIP_IF(this->get_policy().is_gpu());
+    using value_t = std::tuple_element_t<0, TestType>;
+    constexpr std::int64_t m = 1024, n = 256, d = 64;
+    const double scale = GENERATE(0x1p-120, -0x1p-120);
+    std::vector<value_t> x(m * d, value_t(254) / 255), y(n * d, value_t(253) / 255);
+    const auto result = this->compute(this->get_descriptor(scale, 0.0),
+                                      homogen_table::wrap(x.data(), m, d),
+                                      homogen_table::wrap(y.data(), n, d));
+    const auto first = row_accessor<const value_t>(result.get_values()).pull({ 0, 1 });
+    const double expected = scale * d * x[0] * y[0];
+    REQUIRE(std::abs(first[0] / expected - 1.0) < 1e-5);
+}
 
 TEMPLATE_LIST_TEST_M(linear_kernel_batch_test,
                      "linear_kernel multiplies two residual operands across partial blocks",

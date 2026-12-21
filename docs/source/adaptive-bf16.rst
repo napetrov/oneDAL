@@ -75,6 +75,8 @@ and 2 MiB of L2 with a known worker count. For inputs split into high and
 low parts, the kernel adds high times high, high times low and low times
 high. It omits low times low. This saves one multiplication at the cost
 of an extra source of error. Smaller two-residual cases fall back to FP32.
+Linear also uses FP32 for very small scales to avoid underflow when
+compensating for the byte scale of both operands.
 RBF and self-distance
 products require both operands to fit a single component. Nonzero
 magnitudes outside [2^-50, 2^52), infinities and NaNs prevent preparation.

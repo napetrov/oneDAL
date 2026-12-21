@@ -156,7 +156,9 @@ services::Status KernelImplPolynomial<defaultDense, algorithmFPType, cpu>::compu
     }
     if constexpr (std::is_same_v<algorithmFPType, float> && cpu == daal::internal::avx512)
     {
-        if (!isSOARes && par->kernelType == KernelType::linear && degree == 1)
+        // Both byte-grid operands can scale alpha down by 255 squared. Keep the coefficient normal.
+        constexpr float minScale = (std::numeric_limits<float>::min)() * 255.f * 255.f;
+        if (!isSOARes && par->kernelType == KernelType::linear && degree == 1 && std::abs(alpha) >= minScale)
             product.prepare(*a1, *a2, daal::internal::AdaptiveWorkload::linear, gemm);
     }
 #endif

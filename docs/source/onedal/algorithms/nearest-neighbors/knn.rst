@@ -182,6 +182,37 @@ distance between :math:`x_j'` and the most distant feature vector from
 :math:`\tilde{n}(x_j')`. Once tree traversal is finished, :math:`\tilde{n}(x_j')
 \equiv N(x_j')`.
 
+Adaptive BF16 on CPU
+--------------------
+
+Dense FP32 brute-force Euclidean kNN can use :ref:`adaptive-bf16` with
+64 through 16384 features, at least 128 training rows, and at most one
+neighbor per 32 training rows. Start with at least 1024 cold or 256 warm
+queries, and double these minima for a rounding-residual product. A
+warm call validates its training snapshot before using it. Benchmark
+initial and repeated calls separately.
+
+kNN uses 128 queries per block by default and 64 for up to 128 features
+or fewer than 128 queries per worker. With at least 512 features and
+2 MiB of L2 it can use 256 training rows per block if their BF16 panel
+fits in L2. With a single product and a 256-row training block it can
+use 32-query blocks and cover at least half the workers. Normally each
+worker needs a query block. If 128 BF16 training rows exceed L2, at
+least 512 training rows are needed for adaptive preparation.
+
+A single rounded BF16 product is possible with 64 through 1024 features
+and at least 2 MiB of L2. Its wider error bound can increase the number
+of candidates checked directly. The filter recomputes surviving
+distances from coordinate differences before insertion. The final
+FP32 keys can tie. Large common offsets can make the filter less
+effective and cause direct recomputation to dominate runtime.
+
+The adaptive FP32 fallback also recomputes small distances directly.
+For tightly grouped dense inputs with at least 128 rows in each table,
+it can subtract a common origin using a checked copy charged to the
+preparation budget. Compare neighbor recall with a higher-precision
+reference for sensitive workloads.
+
 ---------------------
 Programming Interface
 ---------------------

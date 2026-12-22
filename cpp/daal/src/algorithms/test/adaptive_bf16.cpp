@@ -22,6 +22,70 @@
 #if !defined(DAAL_REF) && defined(TARGET_X86_64)
 namespace daal::internal
 {
+TEST("Adaptive kNN selects query tiles and training panels", "[unit]")
+{
+    constexpr size_t l2 = 2 * 1024 * 1024;
+    using Params        = AdaptiveGemmParameters;
+    const auto small    = Params::select(AdaptiveWorkload::knn, 1024, 64, 8, l2);
+    REQUIRE(small.queryBlock == 64);
+    REQUIRE(small.trainBlock == 128);
+    const auto wide = Params::select(AdaptiveWorkload::knn, 2048, 784, 8, l2);
+    REQUIRE(wide.queryBlock == 128);
+    REQUIRE(wide.trainBlock == 256);
+    REQUIRE(wide.maxProducts == 1);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 2048, 1024, 8, l2).maxProducts == 1);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 2048, 1025, 8, l2).maxProducts == 2);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 2048, 784, 8, l2 / 2).maxProducts == 2);
+    const auto streaming = Params::select(AdaptiveWorkload::knn, 2048, 16384, 8, l2);
+    REQUIRE(streaming.trainBlock == 128);
+    REQUIRE_FALSE(useAdaptiveKnn(2048, 129, 16384, 1, 8, false, false, streaming));
+    REQUIRE(useAdaptiveKnn(2048, 512, 16384, 1, 8, false, false, streaming));
+    const auto busy = Params::select(AdaptiveWorkload::knn, 1024, 784, 16, l2);
+    REQUIRE(useAdaptiveKnn(1024, 4096, 784, 10, 16, false, false, busy));
+    REQUIRE(useAdaptiveKnn(1024, 4096, 784, 10, 17, false, false, busy));
+    const auto socket = Params::select(AdaptiveWorkload::knn, 1024, 784, 56, l2);
+    REQUIRE(socket.queryBlock == 32);
+    REQUIRE(useAdaptiveKnn(1024, 4096, 784, 10, 56, false, false, socket));
+    REQUIRE(useAdaptiveKnn(1024, 4096, 784, 10, 64, false, false, socket));
+    REQUIRE_FALSE(useAdaptiveKnn(1024, 4096, 784, 10, 65, false, false, socket));
+    REQUIRE_FALSE(useAdaptiveKnn(1023, 4096, 784, 10, 56, false, false, socket));
+    REQUIRE_FALSE(useAdaptiveKnn(1024, 4096, 784, 10, 56, true, true, socket));
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 1024, 784, 28, l2).queryBlock == 64);
+    REQUIRE(Params::select(AdaptiveWorkload::knn, 1024, 784, 56, l2 / 2).queryBlock == 64);
+}
+
+TEST("Adaptive kNN charges for packing, residual products and replicated heaps", "[unit]")
+{
+    REQUIRE_FALSE(useAdaptiveKnn(255, 4096, 784, 10, 2, true, false));
+    REQUIRE(useAdaptiveKnn(256, 4096, 784, 10, 2, true, false));
+    REQUIRE_FALSE(useAdaptiveKnn(1023, 4096, 784, 10, 8, false, false));
+    REQUIRE(useAdaptiveKnn(1024, 4096, 784, 10, 8, false, false));
+    REQUIRE_FALSE(useAdaptiveKnn(1024, 4096, 784, 10, 8, false, true));
+    REQUIRE(useAdaptiveKnn(2048, 4096, 784, 10, 8, false, true));
+    REQUIRE_FALSE(useAdaptiveKnn(2048, 4096, 784, 10, 56, true, false));
+    REQUIRE(useAdaptiveKnn(7168, 4096, 784, 10, 56, true, false));
+    REQUIRE_FALSE(useAdaptiveKnn(2048, 4096, 784, 129, 8, true, false));
+    REQUIRE_FALSE(useAdaptiveKnn(2048, 4096, 63, 10, 8, true, false));
+    REQUIRE_FALSE(useAdaptiveKnn(2048, 4096, 16385, 10, 8, true, false));
+}
+
+TEST("BF16 lower bounds do not discard closer points", "[unit]")
+{
+    if (!daal_has_amx_bf16()) return;
+    constexpr size_t d = 784;
+    const bool one     = GENERATE(false, true);
+    std::vector<float> x(d, 1.f), y(d, 1.5038f);
+    AdaptiveBF16Operand<DAAL_BASE_CPU> a, b;
+    REQUIRE(a.prepare(x.data(), d));
+    REQUIRE(b.prepare(y.data(), d, true, one));
+    float dot = 0;
+    a.multiply(b, 0, 0, 1, 1, d, 1, 0, &dot);
+    const double diff = double(x[0]) - y[0];
+    const float norms = d * (1.f + y[0] * y[0]);
+    if (one) REQUIRE(norms - 2 * dot > d * diff * diff);
+    REQUIRE(norms * (1 - a.distanceError(b, d)) - 2 * dot <= d * diff * diff);
+}
+
 TEST("CPU GEMM parameters respect workload, cache and worker count", "[unit]")
 {
     constexpr size_t l2 = 2 * 1024 * 1024;

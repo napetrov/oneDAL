@@ -21,6 +21,7 @@
 #include "src/algorithms/service_gemm_parameters.h"
 namespace daal::internal
 {
+class AdaptiveBF16Cache;
 inline constexpr size_t adaptiveBF16BudgetBytes = 256 * 1024 * 1024;
 } // namespace daal::internal
 #if !defined(DAAL_REF) && defined(TARGET_X86_64)
@@ -65,12 +66,40 @@ private:
     size_t remaining;
 };
 
+inline bool useAdaptiveKnn(size_t queries, size_t rows, size_t features, size_t neighbors, size_t threads, bool cached, bool split,
+                           const AdaptiveGemmParameters & params = {})
+{
+    const size_t tile = params.queryBlock;
+    if (rows < params.minColumns || features < 64 || features > 16384 || neighbors > rows / 32) return false;
+    // A cold call pays for packing both operands. A second GEMM doubles the minimum batch.
+    if (queries < (cached ? params.warmQueries : params.coldQueries) * (split ? 2u : 1u)) return false;
+    // Nested train-block parallelism replicates the exact heaps and their initial refinements.
+    const size_t outer = 1 + (queries - 1) / tile;
+    // Keep the prepared path when a partial wave still covers at least half the workers.
+    const size_t required = params.compactKnnTiles() && !split ? threads - threads / 2 : threads;
+    return outer >= required;
+}
+
 template <CpuType cpu>
 class AdaptiveBF16Operand
 {
 public:
     bool hasResidual() const { return _split; }
     bool rounded() const { return _rounded; }
+
+    // Relative bound on the L2 norm of the discarded residual after one or two RNE conversions.
+    float residualRatio() const
+    {
+        if (!_rounded) return _scale == 1.f ? 0.f : 4 * std::numeric_limits<float>::epsilon();
+        return _split ? 1.f / 65536 : 1.f / 256;
+    }
+
+    float distanceError(const AdaptiveBF16Operand & b, size_t features) const
+    {
+        // Bound the dot error by (x+y+xy)*||a||*||b|| and allow for FP32 norms, GEMM and subtraction.
+        const float x = residualRatio(), y = b.residualRatio();
+        return x + y + x * y + 4 * (features + 8) * std::numeric_limits<float>::epsilon();
+    }
 
     // A prefix can reject a one-component representation. Acceptance still scans every element.
     static bool needsSplit(const float * src, size_t count)
@@ -229,6 +258,29 @@ private:
     float _scale  = 1.f;
     bool _split   = false;
     bool _rounded = false;
+};
+
+// A wrapped training table may change between inferences without changing its address.
+class AdaptiveBF16Cache
+{
+public:
+    DAAL_NEW_DELETE();
+    bool matches(const float * values, size_t count) const
+    {
+        return _original.size() == count && std::memcmp(values, _original.get(), count * sizeof(float)) == 0;
+    }
+
+    bool prepare(const float * values, size_t count, bool allowResidual, bool roundOnly = false)
+    {
+        if (!operand.prepare(values, count, allowResidual, roundOnly) || !_original.reset(count)) return false;
+        std::memcpy(_original.get(), values, count * sizeof(float));
+        return true;
+    }
+
+    AdaptiveBF16Operand<avx512> operand;
+
+private:
+    TArray<float, avx512> _original;
 };
 
 inline bool useAdaptiveBF16(size_t rows, size_t columns, size_t features, const AdaptiveGemmParameters & params)

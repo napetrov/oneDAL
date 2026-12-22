@@ -242,8 +242,8 @@ template <typename FPType, CpuType cpu>
 class EuclideanDistances : public PairwiseDistances<FPType, cpu>
 {
 public:
-    EuclideanDistances(const NumericTable & a, const NumericTable & b, bool squared = true, bool isSqrtNorm = false)
-        : _a(a), _b(b), _squared(squared), _isSqrtNorm(isSqrtNorm)
+    EuclideanDistances(const NumericTable & a, const NumericTable & b, bool squared = true, bool isSqrtNorm = false, FPType cancellationTolerance = 0)
+        : _a(a), _b(b), _squared(squared), _isSqrtNorm(isSqrtNorm), _cancellationTolerance(cancellationTolerance)
     {}
 
     bool prepareSelfDistances(FPType radiusSquared, const AdaptiveGemmParameters & params)
@@ -260,6 +260,60 @@ public:
         }
 #else
         (void)radiusSquared;
+        (void)params;
+#endif
+        return false;
+    }
+
+    bool prepareKnn(services::SharedPtr<AdaptiveBF16Cache> * cache, size_t neighbors, const AdaptiveGemmParameters & params = {}, size_t reserved = 0)
+    {
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+        if constexpr (std::is_same_v<FPType, float> && cpu == avx512)
+        {
+            if (!cache || daal_get_float32_matmul_precision() != Float32MatmulPrecision::adaptive_bf16 || !daal_has_amx_bf16()) return false;
+            const size_t m = _a.getNumberOfRows(), n = _b.getNumberOfRows(), k = _a.getNumberOfColumns();
+            const size_t threads = _daal_threader_get_max_threads();
+            if (k != _b.getNumberOfColumns() || !useAdaptiveKnn(m, n, k, neighbors, threads, cache->get(), false, params)) return false;
+            if (reserved > adaptiveBF16BudgetBytes) return false;
+            AdaptiveBF16Budget budget(adaptiveBF16BudgetBytes - reserved);
+            if (!budget.take(m, k)) return false;
+            const bool snapshot = budget.take(n, k, true);
+            if (!snapshot && (cache->get() || !budget.take(n, k))) return false;
+            ReadRows<float, cpu> block(const_cast<NumericTable &>(_b), 0, n);
+            if (!block.status().ok() || !block.get()) return false;
+            const bool cached = cache->get() && (*cache)->matches(block.get(), n * k);
+            const bool one    = params.maxProducts == 1;
+            const bool a = _left.needsSplit(_a), b = _left.needsSplit(block.get(), n * k);
+            if ((!one && a && b) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, !one && (a || b), params)) return false;
+            if (!_left.prepare(_a, true, one)) return false;
+            if (!snapshot)
+            {
+                // Large batches can still pack the training operand without retaining a copy between calls.
+                if (!_right.prepare(block.get(), n * k, !_left.hasResidual(), one)) return false;
+            }
+            else if (!cached)
+            {
+                if (cache->get() && !budget.take(n, k, true))
+                {
+                    // Signal a confirmed mismatch so the next inference can budget just one snapshot.
+                    cache->reset();
+                    return false;
+                }
+                services::SharedPtr<AdaptiveBF16Cache> next(new AdaptiveBF16Cache());
+                if (!next.get() || !next->prepare(block.get(), n * k, !_left.hasResidual(), one)) return false;
+                *cache = next;
+            }
+            const auto & right = snapshot ? (*cache)->operand : _right;
+            const bool split   = _left.hasResidual() || right.hasResidual();
+            if ((_left.hasResidual() && right.hasResidual()) || !useAdaptiveKnn(m, n, k, neighbors, threads, cached, split, params)) return false;
+            _rhs   = &right;
+            _error = _left.distanceError(right, k);
+            return true;
+        }
+#else
+        (void)cache;
+        (void)neighbors;
+        (void)reserved;
         (void)params;
 #endif
         return false;
@@ -302,6 +356,21 @@ public:
         const FPType * const aa = normBufferA.get() + aOffset;
         const FPType * const bb = (&_a == &_b) ? normBufferA.get() + bOffset : normBufferB.get() + bOffset;
 
+#if !defined(DAAL_REF) && defined(__AVX512F__)
+        if (_rhs && _rhs != &_left)
+        {
+            // Only the kNN filter consumes these lower bounds. It computes actual distances before heap insertion.
+            for (size_t i = 0; i < nRowsC; ++i)
+            {
+                PRAGMA_OMP_SIMD
+                for (size_t j = 0; j < nColsC; ++j)
+                {
+                    res[i * nColsC + j] = (aa[i] + bb[j]) * (1 - _error) - 2 * res[i * nColsC + j];
+                }
+            }
+            return services::Status();
+        }
+#endif
         for (size_t i = 0; i < nRowsC; i++)
         {
             PRAGMA_OMP_SIMD
@@ -329,6 +398,22 @@ public:
             }
         }
 #endif
+        // Large common offsets can hide distinct points in the subtraction of squared norms.
+        if (_cancellationTolerance > 0)
+        {
+            for (size_t i = 0; i < nRowsC; ++i)
+            {
+                for (size_t j = 0; j < nColsC; ++j)
+                {
+                    FPType & d = res[i * nColsC + j];
+                    if (d <= _cancellationTolerance * (aa[i] + bb[j]))
+                    {
+                        d = distancePow2<FPType, cpu>(a + i * nColsA, b + j * nColsA, nColsA);
+                    }
+                }
+            }
+        }
+
         if (!_squared)
         {
             daal::internal::MathInst<FPType, cpu> math;
@@ -490,11 +575,13 @@ protected:
     const NumericTable & _b;
     const bool _squared;
     const bool _isSqrtNorm;
+    const FPType _cancellationTolerance;
 
 #if !defined(DAAL_REF) && defined(__AVX512F__)
-    AdaptiveBF16Operand<cpu> _left;
+    AdaptiveBF16Operand<cpu> _left, _right;
     const AdaptiveBF16Operand<cpu> * _rhs = nullptr;
     FPType _radiusSquared                 = FPType(-1);
+    FPType _error                         = 0;
 #endif
     TArray<FPType, cpu> normBufferA;
     TArray<FPType, cpu> normBufferB;

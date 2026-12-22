@@ -46,6 +46,16 @@ Computation method: *dense*
 The method computes the RBF kernel function :math:`Z=K(X, Y), Z \in \mathbb{R}^{n \times m}` for
 dense :math:`X` and :math:`Y` matrices.
 
+Adaptive BF16 on CPU
+--------------------
+
+The experimental :ref:`adaptive-bf16` mode can accelerate dense FP32
+RBF kernels with at least 512 by 512 output entries and 64 through
+16384 features. Each operand must fit a single BF16 component.
+Cancellation-sensitive squared distances are recomputed directly.
+An identical contiguous row-major input buffer with the same dimensions
+can be packed once per call and charged once to the preparation budget.
+
 ---------------------
 Programming Interface
 ---------------------

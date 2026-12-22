@@ -28,6 +28,7 @@ inline constexpr size_t adaptiveBF16BudgetBytes = 256 * 1024 * 1024;
     #include <cstring>
     #include <limits>
     #include <type_traits>
+    #include "data_management/data/homogen_numeric_table.h"
     #include "src/data_management/service_numeric_table.h"
     #include "src/externals/service_blas.h"
     #include "src/threading/threading.h"
@@ -238,6 +239,43 @@ inline bool useAdaptiveBF16(size_t rows, size_t columns, size_t features, const 
            && features >= minFeatures && columns <= size_t((std::numeric_limits<MKL_INT>::max)()) && features <= 16384 && daal_has_amx_bf16();
 }
 
+template <CpuType cpu>
+struct AdaptiveKernelProduct
+{
+    AdaptiveBF16Operand<cpu> left, right;
+    bool ready  = false;
+    bool shared = false;
+
+    const AdaptiveBF16Operand<cpu> & rhs() const { return shared ? left : right; }
+
+    void prepare(const NumericTable & a, const NumericTable & b, AdaptiveWorkload op, const AdaptiveGemmParameters & params)
+    {
+        const size_t m = a.getNumberOfRows(), n = b.getNumberOfRows(), k = a.getNumberOfColumns();
+        ready = shared = false;
+        if (!useAdaptiveBF16(m, n, k, params) || k != b.getNumberOfColumns()) return;
+        // Share only within this call, while both tables own the same contiguous FP32 storage.
+        if (m == n && a.getDataLayout() == NumericTableIface::aos && b.getDataLayout() == NumericTableIface::aos)
+        {
+            using Table    = data_management::HomogenNumericTable<float>;
+            const auto * x = dynamic_cast<const Table *>(&a);
+            const auto * y = dynamic_cast<const Table *>(&b);
+            shared         = x && y && x->getArray() && x->getArray() == y->getArray();
+        }
+        AdaptiveBF16Budget budget;
+        if (!budget.take(m, k) || (!shared && !budget.take(n, k))) return;
+        // Only linear products can use the two first-order corrections together.
+        const bool linear = op == AdaptiveWorkload::linear && params.maxProducts >= 2;
+        const bool three  = linear && params.maxProducts == 3;
+        if (shared)
+        {
+            if (!three && left.needsSplit(a)) return;
+            ready = left.prepare(a, three);
+            return;
+        }
+        if (left.needsSplit(a) && (!linear || (!three && right.needsSplit(b)))) return;
+        ready = left.prepare(a, linear) && right.prepare(b, linear && (three || !left.hasResidual()));
+    }
+};
 } // namespace internal
 } // namespace daal
 #endif

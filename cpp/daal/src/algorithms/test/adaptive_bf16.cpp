@@ -153,6 +153,46 @@ TEST("BF16 preparation corrects the prefix scale in both directions", "[unit]")
     REQUIRE(std::abs(out - (1.0 / 255 - 2.0)) < 1.e-6);
 }
 
+TEST("Linear and RBF products share only identical input storage within a call", "[unit]")
+{
+    if (!daal_has_amx_bf16() || daal_get_float32_matmul_precision() != Float32MatmulPrecision::adaptive_bf16) return;
+    using Table        = data_management::HomogenNumericTable<float>;
+    constexpr size_t k = 64, m = 1024;
+    std::vector<float> x(m * k, 1.f), y(x);
+    auto a     = Table::create(x.data(), k, m);
+    auto alias = Table::create(x.data(), k, m);
+    auto copy  = Table::create(y.data(), k, m);
+    REQUIRE(a);
+    REQUIRE(alias);
+    REQUIRE(copy);
+    const auto op = GENERATE(AdaptiveWorkload::linear, AdaptiveWorkload::radial);
+    auto params   = AdaptiveGemmParameters::select(op);
+    AdaptiveKernelProduct<DAAL_BASE_CPU> product;
+    product.prepare(*a, *alias, op, params);
+    REQUIRE(product.ready);
+    REQUIRE(&product.left == &product.rhs());
+    product.prepare(*a, *copy, op, params);
+    REQUIRE(product.ready);
+    REQUIRE(&product.left != &product.rhs());
+
+    x.front() = 2.f;
+    product.prepare(*a, *alias, op, params);
+    REQUIRE(product.ready);
+    float out = 0;
+    product.left.multiply(product.rhs(), 0, 0, 1, 1, k, 1.f, 0.f, &out);
+    REQUIRE(out == 67.f);
+    x.back() = 1.004f;
+    product.prepare(*a, *alias, op, params);
+    REQUIRE_FALSE(product.ready);
+    if (op == AdaptiveWorkload::linear)
+    {
+        params.maxProducts = 3;
+        product.prepare(*a, *alias, op, params);
+        REQUIRE(product.ready);
+        REQUIRE(product.rhs().hasResidual());
+    }
+}
+
 TEST("Adaptive BF16 rectangular product with offsets and accumulation", "[unit]")
 {
     if (!daal_has_amx_bf16()) return;

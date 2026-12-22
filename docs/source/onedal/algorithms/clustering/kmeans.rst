@@ -120,6 +120,17 @@ closest to the feature vector :math:`x_j'`,
 .. math::
    y_j' = \mathrm{arg}\min_{1 \leq l \leq k} \| x_j' - c_l \|^2, \quad 1 \leq j \leq m.
 
+Adaptive BF16 on CPU
+--------------------
+
+Dense FP32 Lloyd training can use :ref:`adaptive-bf16` with at least
+128 rows and 128 centers and 64 through 16384 features. It refreshes
+packed centers each iteration and can switch to FP32 during training.
+Parallel center reduction uses a double per feature per active
+partition, up to the smaller of the worker and center counts. If the
+workspace is unavailable, reduction runs serially. Compare cluster
+assignments and iteration counts on representative data.
+
 ---------------------
 Programming Interface
 ---------------------

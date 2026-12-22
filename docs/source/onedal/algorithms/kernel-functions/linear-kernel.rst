@@ -47,6 +47,26 @@ Computation method: *dense*
 The method computes the linear kernel function :math:`Z=K(X, Y), Z \in \mathbb{R}^{n \times m}` for
 dense :math:`X` and :math:`Y` matrices.
 
+Adaptive BF16 on CPU
+--------------------
+
+The experimental :ref:`adaptive-bf16` mode can accelerate dense FP32
+linear kernels with at least 1024 by 256 output entries and 64 through
+16384 features. An identical contiguous row-major input buffer with the
+same dimensions can be packed once per call and charged once to the
+preparation budget.
+
+With two rounding residuals, adaptive BF16 uses three products and
+omits the residual-residual product. This path requires at least
+2048 by 1024 output entries, 512 features, 2 MiB of L2 and a known
+worker count. It also requires one full output region per worker. A
+region is 256 by 1024 entries or 256 by 512 with at least 1024 features.
+For example, a 2048 by 1024 output with 784 features qualifies with up
+to eight workers. Two-residual inputs use FP32 when this threshold is
+missed. A single residual can still use two products. Very small
+kernel scales use FP32 to avoid underflow when compensating for
+normalized byte inputs.
+
 ---------------------
 Programming Interface
 ---------------------

@@ -224,6 +224,14 @@ Cosine raises ``oneapi::dal::domain_error`` when the matrix does not fit on the 
 Cluster extraction runs on the host.
 
 
+Adaptive BF16 on CPU
+--------------------
+
+The experimental :ref:`adaptive-bf16` mode can accelerate brute-force
+Euclidean HDBSCAN for dense FP32 tables with at least 256 rows and
+64 through 16384 features. Requesting the single-linkage tree disables
+adaptive BF16 because small distance changes can reorder the hierarchy.
+
 ---------------------
 Programming Interface
 ---------------------
